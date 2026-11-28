@@ -148,6 +148,48 @@ impl Ui {
         let w = self.width(s, size);
         self.mid(s, cx - w * 0.5, cy, size, color);
     }
+    /// 按显示宽度折行（中英混排安全），最多 max_lines 行，末行超长时补省略号。
+    fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        if s.is_empty() || max_lines == 0 {
+            return Vec::new();
+        }
+        if self.width(s, size) <= max_w {
+            return vec![s.to_string()];
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for ch in s.chars() {
+            let mut test = cur.clone();
+            test.push(ch);
+            if !cur.is_empty() && self.width(&test, size) > max_w {
+                lines.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch);
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        // 别让「。」这类收尾标点单独占一行：并回上一行（面板右侧还有余量）
+        let is_punct = |c: char| "。，、；：！？）】」』…".contains(c);
+        let mut i = 1;
+        while i < lines.len() {
+            if lines[i].chars().all(is_punct) {
+                let tail = lines.remove(i);
+                lines[i - 1].push_str(&tail);
+            } else {
+                i += 1;
+            }
+        }
+        if lines.len() > max_lines {
+            lines.truncate(max_lines);
+            let last = lines.last_mut().unwrap();
+            while !last.is_empty() && self.width(&format!("{last}…"), size) > max_w {
+                last.pop();
+            }
+            last.push('…');
+        }
+        lines
+    }
 }
 
 fn tool_name(t: Tool) -> &'static str {
@@ -315,6 +357,40 @@ fn dump(args: &[String]) {
     }
     if nn_n > 0 { println!("nn_dist={:.2}", nn_sum / nn_n as f32); }
     println!("warriors={:?} farms={:?}", army, farms);
+    // 建筑构成：按族统计六类建筑（含在建），并标出奇观开工/进度
+    {
+        let names = ["房", "仓", "兵", "龛", "塔", "奇"];
+        let mut line = String::from("buildings");
+        for f in 0..3 {
+            let mut n = [0usize; 6];
+            let mut wb = 0.0f32;
+            for b in world.buildings.iter().filter(|b| b.f as usize == f) {
+                let k = match b.kind {
+                    sim::Kind::House => 0,
+                    sim::Kind::Granary => 1,
+                    sim::Kind::Barracks => 2,
+                    sim::Kind::Shrine => 3,
+                    sim::Kind::Tower => 4,
+                    sim::Kind::Wonder => {
+                        wb = b.build;
+                        5
+                    }
+                };
+                n[k] += 1;
+            }
+            line.push_str(&format!("  {}:", sim::FACTION_CN[f]));
+            for (k, name) in names.iter().enumerate() {
+                if n[k] > 0 {
+                    line.push_str(&format!("{}{}", name, n[k]));
+                }
+            }
+            line.push_str(&format!("[{}]", n.iter().sum::<usize>()));
+            if wb > 0.0 {
+                line.push_str(&format!("(奇观{:.0}%)", wb * 100.0));
+            }
+        }
+        println!("{line}");
+    }
     println!(
         "wonder={} fallen={:?} ally={:?} wars={:?} known={:?} targeting={:?}",
         world.wonder_owner,
@@ -367,11 +443,8 @@ fn center_on(cam: &mut Cam, x: f32, y: f32) {
 
 /// 一帧的界面布局：所有区域尺寸只在这里算一次
 struct Layout {
-    sw: f32,
-    sh: f32,
     area: Rect,
     world: Rect,
-    panel: Rect,
     dock: Rect,
     scale: f32,
 }
@@ -394,9 +467,8 @@ impl Layout {
             dw,
             dh,
         );
-        let panel = Rect::new(area.x + area.w, TOP_H + STRIP_H, PANEL_W, sh - TOP_H - STRIP_H);
         let dock = Rect::new(0.0, sh - BOT_H, sw, BOT_H);
-        Layout { sw, sh, area, world, panel, dock, scale }
+        Layout { area, world, dock, scale }
     }
 }
 
@@ -455,13 +527,13 @@ async fn game(
         .position(|a| a == "--detail")
         .and_then(|i| std::env::args().nth(i + 1))
         .and_then(|v| v.parse().ok());
-    let mut victory_seen = false;
-    let mut timeout_seen = false;
+    let mut victory_seen = shot.is_some();
+    let mut timeout_seen = shot.is_some();
     let mut alert: Option<(String, f32, u8)> = None;
     let mut seen_seq = world.log_seq;
     let mut autosave_t = 60.0f32;
     let mut tut_t = 0.0f32;
-    let mut tut_done = false;
+    let mut tut_done = shot.is_some();
     let save_path = "save.pgx";
 
     loop {
@@ -510,7 +582,6 @@ async fn game(
         /* ---------------- 布局 ---------------- */
         let sw = screen_width();
         let sh = screen_height();
-        let panel_w = if show_panel { PANEL_W } else { 0.0 };
 
         let lay = Layout::new(sw, sh, show_panel);
         let scale = lay.scale;
@@ -987,13 +1058,11 @@ async fn game(
         let bw = ((sw - M * 2.0 - gap * (slots - 1.0)) / slots).max(30.0);
         let mut bx = M;
         let mut hovered_tool: Option<Tool> = None;
-        let mut hover_hand = false;
 
         // 手：选中 / 拖动
         {
             let r = Rect::new(bx, btn_y, bw, btn_h);
             let hovered = r.contains(vec2(mx, my));
-            hover_hand = hovered;
             let bg = if hand {
                 Color::new(0.075, 0.125, 0.170, 1.0)
             } else if hovered {
@@ -1081,7 +1150,6 @@ async fn game(
             center_on(&mut cam, fx, fy);
             toast.set("世界重铸");
         }
-        let _ = hover_hand;
 
         /* 工具说明（悬停时浮在底栏上方） */
         let desc = if let Some(t) = hovered_tool {
@@ -1112,30 +1180,34 @@ async fn game(
                 Some(g) => g.text.clone(),
                 None => "全部计划已达成".to_string(),
             };
-            let mut clipped = goal_text;
-            while ui.width(&clipped, 9.0) > PANEL_W - 26.0 && clipped.chars().count() > 4 {
-                clipped.pop();
+            let goal_lines = ui.wrap(&goal_text, 9.0, PANEL_W - 26.0, 1);
+            if let Some(line) = goal_lines.first() {
+                ui.draw(line, px + 12.0, py + 24.0, 9.0, Color::new(0.62, 0.58, 0.42, 1.0));
             }
-            ui.draw(&clipped, px + 12.0, py + 24.0, 9.0, Color::new(0.62, 0.58, 0.42, 1.0));
             draw_rectangle(px + 12.0, py + 38.0, PANEL_W - 24.0, 1.0, EDGE);
 
             let list_top = py + 44.0;
             let graph_h = 84.0;
             let list_bottom = py + ph - graph_h - 30.0;
-            let rows = (((list_bottom - list_top) / 16.0) as i32).max(3) as usize;
+            let text_w = PANEL_W - 26.0;
+            let line_h = 13.0;
             let mut ly = list_top;
-            for e in world.log.iter().rev().take(rows) {
+            for e in world.log.iter().rev() {
                 let c = match e.tone {
                     1 => GOOD,
                     2 => BAD,
                     _ => TEXT,
                 };
-                let mut text = format!("{}年 {}", e.year, e.text);
-                while ui.width(&text, 10.0) > PANEL_W - 26.0 && text.chars().count() > 4 {
-                    text.pop();
+                let text = format!("{}年 {}", e.year, e.text);
+                let lines = ui.wrap(&text, 10.0, text_w, 2);
+                let h = lines.len() as f32 * line_h + 2.0;
+                if ly + h > list_bottom {
+                    break;
                 }
-                ui.draw(&text, px + 12.0, ly, 10.0, c);
-                ly += 15.0;
+                for (i, line) in lines.iter().enumerate() {
+                    ui.draw(line, px + 12.0, ly + i as f32 * line_h, 10.0, c);
+                }
+                ly += h;
             }
 
             /* 人口曲线 */

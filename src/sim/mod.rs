@@ -15,8 +15,11 @@ pub const VH: i32 = H as i32 * TILE;
 pub const MAX_UNITS: usize = 900;
 pub const MAX_PER: usize = 260;
 pub const MAX_ANIMALS: usize = 70;
-pub const MAX_BUILDINGS: usize = 26;
+pub const MAX_BUILDINGS: usize = 40;
 pub const POWER_MAX: f32 = 100.0;
+/// 木料与石料是"囤积型"资源：到顶就停止采集，把人力让给别的事
+pub const WOOD_MAX: f32 = 420.0;
+pub const STONE_MAX: f32 = 320.0;
 pub const TICK: f32 = 1.0 / 30.0;
 pub const CELL: f32 = 4.0;
 pub const GC: usize = (W as f32 / CELL) as usize;
@@ -41,19 +44,6 @@ impl Terrain {
     #[inline]
     pub fn passable(self) -> bool {
         !matches!(self, Terrain::Water | Terrain::Rock)
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Terrain::Water => "水",
-            Terrain::Sand => "沙",
-            Terrain::Grass => "草",
-            Terrain::Farm => "田",
-            Terrain::Forest => "林",
-            Terrain::Rock => "岩",
-            Terrain::Snow => "雪",
-            Terrain::Ash => "焦",
-            Terrain::Road => "路",
-        }
     }
 }
 
@@ -153,7 +143,7 @@ impl Kind {
             Kind::Barracks => (35.0, 12.0),
             Kind::Shrine => (18.0, 22.0),
             Kind::Tower => (10.0, 35.0),
-            Kind::Wonder => (250.0, 35.0),
+            Kind::Wonder => (260.0, 120.0),
         }
     }
 }
@@ -164,17 +154,6 @@ pub enum Mood {
     Hungry,
     Angry,
     Crusade,
-}
-
-impl Mood {
-    pub fn label(self) -> &'static str {
-        match self {
-            Mood::Peace => "安定",
-            Mood::Hungry => "饥荒",
-            Mood::Angry => "愤怒",
-            Mood::Crusade => "圣战",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,7 +216,6 @@ pub struct Goal {
     pub done: bool,
 }
 
-pub const FACTION_NAMES: [&str; 3] = ["HUMANS", "ORCS", "ELVES"];
 pub const FACTION_CN: [&str; 3] = ["人类", "兽人", "精灵"];
 pub const FACTION_BODY: [[u8; 3]; 3] = [[0x5b, 0x8f, 0xf0], [0xe0, 0x6a, 0x40], [0x4f, 0xe3, 0xb0]];
 
@@ -458,7 +436,6 @@ pub struct Stats {
     pub scouts: usize,
     pub shrines: usize,
     pub farms: usize,
-    pub kills: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -536,7 +513,6 @@ pub struct World {
     last_bless: f32,
     hist_t: f32,
     event_t: f32,
-    season_seen: usize,
     hero_count: [u16; 3],
 }
 
@@ -616,7 +592,6 @@ impl World {
             last_bless: -9.0,
             hist_t: 0.0,
             event_t: 45.0,
-            season_seen: 0,
             hero_count: [0; 3],
         };
         w.generate();
@@ -818,10 +793,7 @@ impl World {
                         }
                     }
                     if n > 0 && (sum / n as f32) < 26.0 {
-                        self.war_target[f] = None;
-                        self.war_t[f] = 0.0;
-                        self.army_path[f].clear();
-                        self.army_wp[f] = 0;
+                        self.stand_down(f, 60.0);
                         self.log(2, format!("{}军队士气崩溃，全线溃退。", FACTION_CN[f]));
                         continue;
                     }
@@ -831,16 +803,7 @@ impl World {
                     let t = self.war_target[f].unwrap();
                     let gone = self.enemy_building_near(f as u8, t.0, t.1, 12.0).is_none();
                     if gone || self.war_t[f] > 170.0 {
-                        self.war_target[f] = None;
-                        self.war_t[f] = 0.0;
-                        self.army_path[f].clear();
-                        self.army_wp[f] = 0;
-                        self.wp_t[f] = 0.0;
-                        for g in 0..3 {
-                            if g != f {
-                                self.factions[f].rel[g] += 15.0;
-                            }
-                        }
+                        self.stand_down(f, 75.0);
                         self.log(
                             1,
                             format!(
@@ -892,6 +855,7 @@ impl World {
             }
         }
         self.update_buildings(dt);
+        self.check_wonder();
         self.economy(dt);
         self.grow(dt);
         self.update_mood(dt);
@@ -932,6 +896,8 @@ impl World {
         self.backlash = (self.backlash - dt).max(0.0);
         for f in 0..3 {
             self.warn_t[f] -= dt;
+            // 停战冷却：刚收兵的一方要过一阵子才可能重新开战
+            self.peace_t[f] = (self.peace_t[f] - dt).max(0.0);
         }
         self.shake = (self.shake - dt * 30.0).max(0.0);
         self.flash = (self.flash - dt * 2.4).max(0.0);
@@ -1065,23 +1031,49 @@ impl World {
         }
     }
 
+    /// 收兵：清空远征状态，给双方一段停战冷却，并把关系从"血仇"拉回可修复的范围。
+    /// 没有这个天花板的话，每场战争的 -30/-40 会一路叠到 -100，世界会永远打下去。
+    pub(crate) fn stand_down(&mut self, f: usize, truce: f32) {
+        self.war_target[f] = None;
+        self.war_t[f] = 0.0;
+        self.army_path[f].clear();
+        self.army_wp[f] = 0;
+        self.wp_t[f] = 0.0;
+        self.peace_t[f] = self.peace_t[f].max(truce);
+        for g in 0..3 {
+            if g != f {
+                self.factions[f].rel[g] = (self.factions[f].rel[g] + 22.0).max(-60.0);
+                self.factions[g].rel[f] = (self.factions[g].rel[f] + 18.0).max(-55.0);
+            }
+        }
+    }
+
     /// 玩家调停：花神力让某个文明收兵
     pub fn mediate(&mut self, f: usize) -> bool {
         if self.war_target[f].is_none() || !self.spend(25.0) {
             return false;
         }
-        self.war_target[f] = None;
-        self.war_t[f] = 0.0;
-        self.army_path[f].clear();
-        self.army_wp[f] = 0;
-        for g in 0..3 {
-            if g != f {
-                self.factions[f].rel[g] += 20.0;
-                self.factions[g].rel[f] += 14.0;
-            }
-        }
+        self.stand_down(f, 90.0);
         self.log(1, format!("神谕降临，{}收兵回城。", FACTION_CN[f]));
         true
+    }
+
+    /// 奇观完工即胜利。收尾必须集中检查：工匠收尾和工地自动成型是两条路径，
+    /// 只在工匠那条路上判胜会漏掉自动完工的奇观（历史上真的漏过）。
+    fn check_wonder(&mut self) {
+        if self.wonder_owner != 255 {
+            return;
+        }
+        let done = self
+            .buildings
+            .iter()
+            .find(|b| b.kind == Kind::Wonder && b.build >= 1.0)
+            .map(|b| b.f);
+        if let Some(f) = done {
+            self.wonder_owner = f;
+            self.flash = 0.6;
+            self.log(1, format!("★ {}建成了奇观，世界为之震动。", FACTION_CN[f as usize]));
+        }
     }
 
     fn check_goals(&mut self) {
@@ -1335,7 +1327,6 @@ impl World {
     fn move_to(&self, u: &mut Unit, tx: f32, ty: f32, dt: f32, spd: f32) {
         let dx = tx - u.x;
         let dy = ty - u.y;
-        let d = (dx * dx + dy * dy).sqrt().max(0.001);
         let want = dy.atan2(dx);
 
         // 期望方向
@@ -1513,7 +1504,7 @@ impl World {
                 });
         if near_fire {
             u.act = Act::Flee;
-            let (mut dx, mut dy) = (u.x - home_x, u.y - home_y);
+            let (mut dx, dy) = (u.x - home_x, u.y - home_y);
             if dx.abs() < 0.01 && dy.abs() < 0.01 {
                 dx = 1.0;
             }
@@ -1664,10 +1655,6 @@ impl World {
                             if k != Kind::House {
                                 self.log(1, format!("{} 的{}落成。", FACTION_CN[ff], k.name()));
                             }
-                            if k == Kind::Wonder && self.wonder_owner == 255 {
-                                self.wonder_owner = ff as u8;
-                                self.log(1, format!("★ {}建成了奇观，世界为之震动。", FACTION_CN[ff]));
-                            }
                         }
                     }
                     return;
@@ -1817,7 +1804,7 @@ impl World {
                     return;
                 }
             }
-            if t == Terrain::Forest && wood < 420.0 {
+            if t == Terrain::Forest && wood < WOOD_MAX {
                 u.act = Act::Gather;
                 u.act_t += dt;
                 if u.act_t > 1.2 {
@@ -1830,15 +1817,16 @@ impl World {
                 }
                 return;
             }
-            if stone < 40.0 {
-                if let Some((rx, ry)) = self.find_rock(u.x, u.y, 16) {
+            if stone < STONE_MAX {
+                // 石料是战略资源：聚落附近没石头时，允许走远一点去找矿脉
+                if let Some((rx, ry)) = self.find_rock(u.x, u.y, 28) {
                     let d = ((u.x - rx).powi(2) + (u.y - ry).powi(2)).sqrt();
                     if d < 1.6 {
                         u.act = Act::Mine;
                         u.act_t += dt;
                         if u.act_t > 1.5 {
                             u.act_t = 0.0;
-                            self.factions[f].stone += 0.7;
+                            self.factions[f].stone = (self.factions[f].stone + 0.7).min(STONE_MAX);
                             u.xp += 5.0;
                             self.gain_level(u);
                             self.burst(rx, ry, 3, [0x8a, 0x8a, 0x9a]);
@@ -1851,7 +1839,7 @@ impl World {
                     }
                 }
             }
-            if t != Terrain::Forest && wood < 420.0 {
+            if t != Terrain::Forest && wood < WOOD_MAX {
                 if let Some((fx, fy)) = self.find_tile(u.x, u.y, 18, Terrain::Forest) {
                     u.act = Act::Walk;
                     self.move_to(u, fx, fy, dt, 1.5);
@@ -1967,22 +1955,6 @@ impl World {
         let mut bd = maxd;
         for (i, b) in self.buildings.iter().enumerate() {
             if b.f != f || b.build >= 1.0 {
-                continue;
-            }
-            let d = ((b.x - x).powi(2) + (b.y - y).powi(2)).sqrt();
-            if d < bd {
-                bd = d;
-                best = Some((b.x, b.y, i));
-            }
-        }
-        best
-    }
-
-    fn raid_target(&self, x: f32, y: f32, f: u8) -> Option<(f32, f32, usize)> {
-        let mut best = None;
-        let mut bd = 120.0;
-        for (i, b) in self.buildings.iter().enumerate() {
-            if b.f == f {
                 continue;
             }
             let d = ((b.x - x).powi(2) + (b.y - y).powi(2)).sqrt();
@@ -2193,15 +2165,19 @@ impl World {
         // 需要什么就开工地
         for f in 0..3 {
             let st = self.stats[f];
-            if self.buildings.iter().filter(|b| b.f as usize == f).count() >= MAX_BUILDINGS {
-                continue;
-            }
+            let at_cap = self.buildings.iter().filter(|b| b.f as usize == f).count() >= MAX_BUILDINGS;
             if self.buildings.iter().any(|b| b.f as usize == f && b.build < 1.0) {
                 continue;
             }
             let wonder_done = self.wonder_owner != 255
                 || self.buildings.iter().any(|b| b.kind == Kind::Wonder);
-            let want = if self.counts[f] >= 140 && !wonder_done && self.factions[f].wood >= 340.0 {
+            // 奇观是举族工程：人口、木料、石料都到位才开工（否则先攒料，不抢房子位）
+            let (ww, ws) = Kind::Wonder.cost();
+            let can_wonder = self.counts[f] >= 140
+                && !wonder_done
+                && self.factions[f].wood >= ww
+                && self.factions[f].stone >= ws;
+            let want = if can_wonder {
                 Kind::Wonder
             } else if st.shrines < ((self.counts[f] / 70).max(1)) {
                 Kind::Shrine
@@ -2233,6 +2209,10 @@ impl World {
                 if self.factions[f].wood < cw || self.factions[f].stone < cs || self.factions[f].food < cf {
                     continue;
                 }
+            }
+            // 建筑位满了就只剩奇观能破例：它是全族的终极目标，值得占最后一格
+            if at_cap && pick != Kind::Wonder {
+                continue;
             }
             let cx = self.factions[f].cx;
             let cy = self.factions[f].cy;
@@ -2282,31 +2262,6 @@ impl World {
                 break;
             }
         }
-    }
-
-    /// 找最近的一块自家农田
-    fn nearest_farm(&self, x: f32, y: f32, f: usize) -> Option<(f32, f32)> {
-        let ux = x as i32;
-        let uy = y as i32;
-        let mut best: Option<(i32, i32, i32)> = None;
-        for dy in -7..=7i32 {
-            for dx in -7..=7i32 {
-                let nx = ux + dx;
-                let ny = uy + dy;
-                if nx < 0 || ny < 0 || nx >= W as i32 || ny >= H as i32 {
-                    continue;
-                }
-                let i = ny as usize * W + nx as usize;
-                if self.terrain[i] != Terrain::Farm || self.farm_owner[i] != u8::try_from(f).unwrap_or(0) + 1 {
-                    continue;
-                }
-                let d = dx * dx + dy * dy;
-                if best.map(|(bd, _, _)| d < bd).unwrap_or(true) {
-                    best = Some((d, nx, ny));
-                }
-            }
-        }
-        best.map(|(_, nx, ny)| (nx as f32 + 0.5, ny as f32 + 0.5))
     }
 
     /// 选一块最合适的开垦地：优先四邻已有自家农田的空地，其次离中心近的
@@ -3057,7 +3012,7 @@ mod tests {
         assert!(w.counts.iter().sum::<usize>() == w.units.len());
         assert!(w.power <= POWER_MAX + 0.001);
         assert!(w.animals.len() <= MAX_ANIMALS + 8);
-        assert!(w.buildings.len() <= 3 * MAX_BUILDINGS);
+        assert!(w.buildings.len() <= 3 * (MAX_BUILDINGS + 1));
         assert!(w.history.len() <= 120);
         assert!(w.log.len() <= 160);
     }
@@ -3097,6 +3052,53 @@ mod tests {
         assert!(warriors > 0, "没有战士");
         assert!(builders > 0, "没有工匠");
         assert!(w.units.iter().any(|u| u.level >= 2), "没人升级");
+    }
+
+    #[test]
+    fn stone_economy_and_shrines_grow() {
+        let mut w = World::new(4);
+        for _ in 0..(900.0 / TICK) as usize {
+            w.tick(TICK);
+        }
+        let stone: Vec<f32> = (0..3).map(|f| w.factions[f].stone).collect();
+        assert!(stone.iter().any(|s| *s > 60.0), "石料卡死在 {stone:?}");
+        let shrines: Vec<usize> = (0..3).map(|f| w.count_of(f, Kind::Shrine)).collect();
+        assert!(
+            shrines.iter().sum::<usize>() >= 3,
+            "神龛没有随石料增长: {shrines:?}"
+        );
+    }
+
+    #[test]
+    fn truce_lifts_relations_and_cools_down() {
+        let mut w = World::new(8);
+        w.factions[0].rel[1] = -100.0;
+        w.factions[1].rel[0] = -100.0;
+        w.war_target[0] = Some((w.factions[1].cx, w.factions[1].cy));
+        w.war_t[0] = 30.0;
+        w.stand_down(0, 60.0);
+        assert!(w.war_target[0].is_none());
+        assert!(w.peace_t[0] >= 60.0);
+        assert!(w.factions[0].rel[1] > -100.0);
+        assert!(w.factions[1].rel[0] > -100.0);
+    }
+
+    #[test]
+    fn completed_wonder_claims_victory() {
+        let mut w = World::new(12);
+        let (cx, cy) = (w.factions[1].cx, w.factions[1].cy);
+        w.buildings.push(Building {
+            x: cx,
+            y: cy,
+            f: 1,
+            kind: Kind::Wonder,
+            hp: 110.0,
+            build: 1.0,
+            cool: 0.0,
+        });
+        w.tick(TICK);
+        assert_eq!(w.wonder_owner, 1, "完工的奇观没有结算胜利");
+        assert!(w.log.iter().any(|e| e.text.contains("奇观")));
     }
 
     #[test]

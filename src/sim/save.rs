@@ -416,6 +416,7 @@ impl World {
                 w.army_wp[f] = 0;
             }
         }
+        let _ = o;
         Some(w)
     }
 }

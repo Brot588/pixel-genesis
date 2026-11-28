@@ -199,14 +199,7 @@ impl World {
 
             if self.war_target[f].is_some() {
                 if army < 5 || food < 12.0 {
-                    self.war_target[f] = None;
-                    self.war_t[f] = 0.0;
-                    for g in 0..3 {
-                        if g != f {
-                            self.factions[f].rel[g] += 28.0;
-                            self.factions[g].rel[f] += 12.0;
-                        }
-                    }
+                    self.stand_down(f, 60.0);
                     self.log(1, format!("{}议会决定停战，撤军回城。", FACTION_CN[f]));
                 }
                 continue;
@@ -263,9 +256,7 @@ impl World {
                         && self.war_target[f].is_none()
                         && self.rng.f32() < 0.3
                     {
-                        self.war_target[g] = None;
-                        self.war_t[g] = 0.0;
-                        self.army_path[g].clear();
+                        self.stand_down(g, 45.0);
                         self.factions[g].rel[h] += 12.0;
                         self.factions[h].rel[g] += 12.0;
                         self.log(1, format!("{}出面调停，{}暂时收兵。", FACTION_CN[f], FACTION_CN[g]));
@@ -274,6 +265,10 @@ impl World {
             }
 
             if !has_leader || pop < 10 || self.known[f].is_empty() {
+                continue;
+            }
+            // 刚收兵：休战期内不再提开战议案
+            if self.peace_t[f] > 0.0 {
                 continue;
             }
 
@@ -311,11 +306,9 @@ impl World {
                 continue;
             }
             let mut worst = 0.0f32;
-            let mut worst_g = 0usize;
             for g in 0..3 {
                 if g != f && self.factions[f].rel[g] < worst {
                     worst = self.factions[f].rel[g];
-                    worst_g = g;
                 }
             }
             let mood = self.factions[f].mood;
