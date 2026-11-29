@@ -168,38 +168,61 @@ fn art_parts(f: usize, rows: &[&str], y0: i32, flash: bool) -> Vec<Part> {
     out
 }
 
-fn tool_parts(f: usize, job: Job, pose: u8, flash: bool) -> Vec<Part> {
+fn tool_parts(f: usize, job: Job, kind: UnitKind, pose: u8, flash: bool) -> Vec<Part> {
     let w = |c: [u8; 3]| if flash { mix_white(c) } else { c };
     let mut v: Vec<Part> = Vec::with_capacity(6);
     match job {
-        Job::Warrior => match f {
-            0 => {
+        Job::Warrior => match kind {
+            UnitKind::Ranged => {
+                // 短弓 + 箭
                 if pose == 2 {
-                    v.push(p(10, 8, 4, 1, w(STEEL)));
-                    v.push(p(9, 8, 1, 3, w(GOLD)));
+                    v.push(p(9, 7, 3, 1, w(WOOD)));
+                    v.push(p(11, 5, 1, 3, w([0xd8, 0xd8, 0xc8])));
                 } else {
-                    let dy = if pose == 1 { -1 } else { 0 };
-                    v.push(p(10, 3 + dy, 1, 7, w(STEEL)));
-                    v.push(p(9, 9 + dy, 3, 1, w(GOLD)));
+                    v.push(p(10, 5, 1, 6, w(WOOD)));
+                    v.push(p(11, 6, 1, 4, w([0xd8, 0xd8, 0xc8])));
                 }
             }
-            1 => {
+            UnitKind::Heavy => {
+                // 双手斧
                 if pose == 2 {
                     v.push(p(9, 9, 4, 1, w(WOOD)));
-                    v.push(p(11, 6, 2, 3, w(STEEL)));
+                    v.push(p(11, 7, 2, 3, w(STEEL)));
                 } else {
                     let dy = if pose == 1 { -1 } else { 0 };
-                    v.push(p(11, 4 + dy, 1, 8, w(WOOD)));
-                    v.push(p(9, 2 + dy, 3, 3, w(STEEL)));
+                    v.push(p(10, 3 + dy, 1, 8, w(WOOD)));
+                    v.push(p(8, 2 + dy, 4, 2, w(STEEL)));
                 }
             }
-            _ => {
-                v.push(p(11, 3, 1, 9, w(WOOD)));
-                v.push(p(10, 5, 1, 5, w([0xd8, 0xd8, 0xc8])));
-                if pose >= 1 {
-                    v.push(p(9, 6, 2, 1, w(WOOD)));
+            UnitKind::Melee => match f {
+                0 => {
+                    if pose == 2 {
+                        v.push(p(10, 8, 4, 1, w(STEEL)));
+                        v.push(p(9, 8, 1, 3, w(GOLD)));
+                    } else {
+                        let dy = if pose == 1 { -1 } else { 0 };
+                        v.push(p(10, 3 + dy, 1, 7, w(STEEL)));
+                        v.push(p(9, 9 + dy, 3, 1, w(GOLD)));
+                    }
                 }
-            }
+                1 => {
+                    if pose == 2 {
+                        v.push(p(9, 9, 4, 1, w(WOOD)));
+                        v.push(p(11, 6, 2, 3, w(STEEL)));
+                    } else {
+                        let dy = if pose == 1 { -1 } else { 0 };
+                        v.push(p(11, 4 + dy, 1, 8, w(WOOD)));
+                        v.push(p(9, 2 + dy, 3, 3, w(STEEL)));
+                    }
+                }
+                _ => {
+                    v.push(p(11, 3, 1, 9, w(WOOD)));
+                    v.push(p(10, 5, 1, 5, w([0xd8, 0xd8, 0xc8])));
+                    if pose >= 1 {
+                        v.push(p(9, 6, 2, 1, w(WOOD)));
+                    }
+                }
+            },
         },
         Job::Builder => {
             if pose == 2 {
@@ -592,7 +615,7 @@ impl Frame {
             }
         }
 
-        parts.extend(tool_parts(f, u.job, pose, flash));
+        parts.extend(tool_parts(f, u.job, u.kind, pose, flash));
 
         // 英雄：背后一片披风（先画，压在身体下面）
         if u.hero && !flash {
@@ -891,6 +914,34 @@ impl Frame {
                 // 旗
                 r!(7.0, -20.0, 0.8, 9.0, [0x5a, 0x44, 0x30]);
                 r!(7.6, -20.0, 4.0, 2.8, flag);
+            }
+            Kind::Market => {
+                // 集市：木棚 + 摊位 + 彩布
+                r!(-14.0, 4.0, 28.0, 3.0, [0x6e, 0x5a, 0x40]);
+                r!(-12.0, -4.0, 24.0, 8.0, [0xb8, 0x9a, 0x6a]);
+                r!(-13.0, -7.0, 26.0, 3.0, [0x8a, 0x3a, 0x32]);
+                for i in 0..3 {
+                    r!(-12.0 + i as f32 * 8.0, -7.0, 0.6, 11.0, [0x5a, 0x44, 0x2e]);
+                }
+                // 摊位上的货筐
+                r!(-10.0, 0.0, 4.0, 3.0, [0xc8, 0xaa, 0x62]);
+                r!(-2.0, 0.0, 4.0, 3.0, [0x8a, 0x5a, 0x32]);
+                r!(6.0, 0.0, 4.0, 3.0, [0x6a, 0x8a, 0x4a]);
+                // 布幡
+                r!(12.0, -14.0, 0.8, 12.0, [0x5a, 0x44, 0x30]);
+                r!(12.6, -14.0, 4.0, 3.0, [0xd8, 0x8a, 0x3a]);
+            }
+            Kind::Wall => {
+                // 城墙段：石基 + 雉堞
+                r!(-18.0, -2.0, 36.0, 12.0, [0x7a, 0x76, 0x6e]);
+                r!(-18.0, -2.0, 36.0, 1.2, [0x9a, 0x96, 0x8c]);
+                for i in 0..9 {
+                    r!(-18.0 + i as f32 * 4.0, 0.0, 0.5, 10.0, [0x66, 0x62, 0x5a]);
+                }
+                for i in 0..6 {
+                    r!(-18.0 + i as f32 * 6.2, -6.0, 3.6, 4.2, [0x8a, 0x86, 0x7c]);
+                }
+                r!(-18.0, -6.0, 36.0, 1.2, [0x6a, 0x66, 0x5e]);
             }
             Kind::Wonder => {
                 // 三层台基

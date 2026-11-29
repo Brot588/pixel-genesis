@@ -74,6 +74,12 @@ impl World {
             self.flat_fallback();
         }
         self.farm_owner.iter_mut().for_each(|o| *o = 0);
+        self.fert = vec![100; W * H];
+        self.rock_hp = self
+            .terrain
+            .iter()
+            .map(|t| if *t == Terrain::Rock { 100 } else { 0 })
+            .collect();
         self.name_continents();
         self.goals = vec![
             Goal { year: 5, text: "三族都还活着".into(), done: false },

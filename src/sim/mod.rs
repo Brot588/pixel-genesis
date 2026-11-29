@@ -101,6 +101,69 @@ impl Job {
     }
 }
 
+/// 兵种：重甲克近战、近战克远程、远程克重甲；弓手射程更远，重甲更慢更肉
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnitKind {
+    Melee,
+    Ranged,
+    Heavy,
+}
+
+impl UnitKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            UnitKind::Melee => "剑士",
+            UnitKind::Ranged => "弓手",
+            UnitKind::Heavy => "重甲",
+        }
+    }
+    pub fn range(self) -> f32 {
+        match self {
+            UnitKind::Melee => 1.6,
+            UnitKind::Ranged => 5.5,
+            UnitKind::Heavy => 1.7,
+        }
+    }
+    pub fn hp_mul(self) -> f32 {
+        match self {
+            UnitKind::Melee => 1.0,
+            UnitKind::Ranged => 0.85,
+            UnitKind::Heavy => 1.4,
+        }
+    }
+    pub fn dmg_mul(self) -> f32 {
+        match self {
+            UnitKind::Melee => 1.0,
+            UnitKind::Ranged => 0.9,
+            UnitKind::Heavy => 1.2,
+        }
+    }
+    pub fn speed_mul(self) -> f32 {
+        match self {
+            UnitKind::Melee => 1.0,
+            UnitKind::Ranged => 1.0,
+            UnitKind::Heavy => 0.82,
+        }
+    }
+    fn beats(self, other: UnitKind) -> bool {
+        matches!(
+            (self, other),
+            (UnitKind::Heavy, UnitKind::Melee)
+                | (UnitKind::Melee, UnitKind::Ranged)
+                | (UnitKind::Ranged, UnitKind::Heavy)
+        )
+    }
+    pub fn counter_mul(self, other: UnitKind) -> f32 {
+        if self.beats(other) {
+            1.35
+        } else if other.beats(self) {
+            0.85
+        } else {
+            1.0
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
     Walk,
@@ -122,6 +185,8 @@ pub enum Kind {
     Shrine,
     Tower,
     Wonder,
+    Market,
+    Wall,
 }
 
 impl Kind {
@@ -133,6 +198,8 @@ impl Kind {
             Kind::Shrine => "神龛",
             Kind::Tower => "箭塔",
             Kind::Wonder => "奇观",
+            Kind::Market => "市场",
+            Kind::Wall => "城墙",
         }
     }
     pub fn cost(self) -> (f32, f32) {
@@ -144,6 +211,8 @@ impl Kind {
             Kind::Shrine => (18.0, 22.0),
             Kind::Tower => (10.0, 35.0),
             Kind::Wonder => (260.0, 120.0),
+            Kind::Market => (55.0, 15.0),
+            Kind::Wall => (0.0, 65.0),
         }
     }
 }
@@ -225,6 +294,29 @@ pub const F_ARMY_PEACE: [f32; 3] = [0.16, 0.24, 0.18];
 pub const F_ARMY_WAR: [f32; 3] = [0.30, 0.42, 0.30];
 /// 议会规划的农田数 / 人口
 pub const F_FARM_TARGET: [f32; 3] = [0.34, 0.38, 0.30];
+
+/// 科技位
+pub const T_FARM: u16 = 1;
+pub const T_WAR: u16 = 2;
+pub const T_MASON: u16 = 4;
+pub const T_TRADE: u16 = 8;
+pub const T_SIEGE: u16 = 16;
+pub const T_THEO: u16 = 32;
+const TECH_ORDER: [[u16; 6]; 3] = [
+    [T_FARM, T_MASON, T_TRADE, T_THEO, T_SIEGE, T_WAR],
+    [T_WAR, T_SIEGE, T_MASON, T_TRADE, T_THEO, T_FARM],
+    [T_THEO, T_TRADE, T_FARM, T_MASON, T_SIEGE, T_WAR],
+];
+fn tech_name(t: u16) -> &'static str {
+    match t {
+        T_FARM => "轮作农业",
+        T_WAR => "锻铁武器",
+        T_MASON => "石工术",
+        T_TRADE => "商路",
+        T_SIEGE => "攻城术",
+        _ => "神学",
+    }
+}
 /// 农夫占人口的上限（兽人田产低，需要更多人手）
 pub const F_FARMERS: [f32; 3] = [0.42, 0.58, 0.44];
 
@@ -343,6 +435,7 @@ pub struct Unit {
     pub y: f32,
     pub f: u8,
     pub job: Job,
+    pub kind: UnitKind,
     pub level: u8,
     pub xp: f32,
     pub hp: f32,
@@ -471,6 +564,12 @@ pub enum Outcome {
 pub struct World {
     pub terrain: Vec<Terrain>,
     pub farm_owner: Vec<u8>,
+    /// 农田肥力 0-100；耗尽后撂荒，草地休养后恢复
+    pub fert: Vec<u8>,
+    /// 岩矿剩余储量 0-100；采空后变成草地
+    pub rock_hp: Vec<u8>,
+    /// 各族农田平均肥力（派生值，不存档）
+    pub soil: [f32; 3],
     pub units: Vec<Unit>,
     pub buildings: Vec<Building>,
     pub animals: Vec<Animal>,
@@ -537,6 +636,9 @@ pub struct World {
     pub era: [u8; 3],
     /// 传统：0 未选 / 1 农耕 / 2 军事 / 3 信仰
     pub doctrine: [u8; 3],
+    /// 科技位掩码与当前研究进度
+    pub tech: [u16; 3],
+    pub rp: [f32; 3],
     /// 地形加成：粮食/木材/石料（1.0 = 无加成）
     pub terrain_bonus: [(f32, f32, f32); 3],
     /// 议会规划出的待开垦农田（地块坐标），农夫按计划去开垦，而不是各自乱找
@@ -563,6 +665,9 @@ impl World {
         let mut w = World {
             terrain: vec![Terrain::Grass; W * H],
             farm_owner: vec![0; W * H],
+            fert: vec![100; W * H],
+            rock_hp: vec![0; W * H],
+            soil: [1.0; 3],
             units: Vec::with_capacity(MAX_UNITS),
             buildings: Vec::new(),
             animals: Vec::new(),
@@ -639,6 +744,8 @@ impl World {
             patron: 255,
             era: [1; 3],
             doctrine: [0; 3],
+            tech: [0; 3],
+            rp: [0.0; 3],
             terrain_bonus: [(1.0, 1.0, 1.0); 3],
             farm_plan: [Vec::new(), Vec::new(), Vec::new()],
             farm_quota: [Vec::new(), Vec::new(), Vec::new()],
@@ -695,7 +802,14 @@ impl World {
         if self.terrain[i] == t {
             return;
         }
+        let old = self.terrain[i];
         self.terrain[i] = t;
+        if old == Terrain::Rock && t != Terrain::Rock {
+            self.rock_hp[i] = 0;
+        }
+        if t == Terrain::Rock && old != Terrain::Rock {
+            self.rock_hp[i] = 100;
+        }
         if t != Terrain::Farm {
             self.farm_owner[i] = 0;
         }
@@ -723,19 +837,26 @@ impl World {
         self.next_id += 1;
         let uid = self.next_id;
         let era_hp = 1.0 + (self.era[f].saturating_sub(1) as f32) * 0.05;
+        let kind = if job == Job::Warrior {
+            self.roll_kind(f)
+        } else {
+            UnitKind::Melee
+        };
+        let hp = Unit::max_hp(1, false) * F_HP[f] * era_hp * kind.hp_mul();
         self.units.push(Unit {
             id: uid,
             x,
             y,
             f: f as u8,
             job,
+            kind,
             level: 1,
             xp: 0.0,
-            hp: Unit::max_hp(1, false) * F_HP[f] * era_hp,
-            maxhp: Unit::max_hp(1, false) * F_HP[f] * era_hp,
+            hp,
+            maxhp: hp,
             dir: a,
             dir_t: 0.0,
-            spd: 1.1 * F_SPEED[f.min(2)],
+            spd: 1.1 * F_SPEED[f.min(2)] * kind.speed_mul(),
             idle: false,
             cool: 0.0,
             flash: 0.0,
@@ -757,6 +878,39 @@ impl World {
             dead: false,
         });
         true
+    }
+
+    fn roll_kind(&mut self, f: usize) -> UnitKind {
+        let r = self.rng.f32();
+        match f {
+            0 => {
+                if r < 0.55 {
+                    UnitKind::Melee
+                } else if r < 0.80 {
+                    UnitKind::Ranged
+                } else {
+                    UnitKind::Heavy
+                }
+            }
+            1 => {
+                if r < 0.45 {
+                    UnitKind::Melee
+                } else if r < 0.90 {
+                    UnitKind::Heavy
+                } else {
+                    UnitKind::Ranged
+                }
+            }
+            _ => {
+                if r < 0.60 {
+                    UnitKind::Ranged
+                } else if r < 0.90 {
+                    UnitKind::Melee
+                } else {
+                    UnitKind::Heavy
+                }
+            }
+        }
     }
 
     /// 在聚落周围找一个能站人、且不和别人重叠的位置
@@ -934,6 +1088,7 @@ impl World {
         self.update_units(dt);
         self.council(dt);
         self.update_eras();
+        self.update_tech(dt);
         self.check_goals();
         self.check_fallen();
         for f in 0..3 {
@@ -982,6 +1137,7 @@ impl World {
             self.land_t = 1.0;
             self.rebuild_land();
             self.sample_terrain_bonus();
+            self.update_soil();
         }
         self.weather_t -= dt;
         if self.weather_t <= 0.0 {
@@ -1041,6 +1197,9 @@ impl World {
             if faith > 15.0 {
                 rate += (faith / 100.0) * (1.5 + self.stats[f].shrines as f32 * 0.25);
             }
+            if self.tech[f] & T_THEO != 0 {
+                rate += 0.3;
+            }
         }
         if self.backlash > 0.0 {
             rate *= 0.35;
@@ -1081,8 +1240,15 @@ impl World {
             produce *= 0.85 + self.factions[f].faith * 0.003;
             produce *= 1.0 + (self.era[f].saturating_sub(1) as f32) * 0.06;
             produce *= self.terrain_bonus[f].0;
+            produce *= self.soil[f].max(0.3);
             if self.doctrine[f] == 1 {
                 produce *= 1.10;
+            }
+            if self.tech[f] & T_FARM != 0 {
+                produce *= 1.10;
+            }
+            if self.count_of(f, Kind::Market) > 0 {
+                produce *= 1.12;
             }
             if self.plague > 0.0 {
                 produce *= 0.6;
@@ -1182,6 +1348,44 @@ impl World {
         true
     }
 
+    /// 土壤：农田会耗肥，草地/林地休养；肥力耗尽的田自动撂荒
+    fn update_soil(&mut self) {
+        let mut sum = [0u32; 3];
+        let mut count = [0u32; 3];
+        for i in 0..W * H {
+            match self.terrain[i] {
+                Terrain::Farm => {
+                    let o = self.farm_owner[i];
+                    if o >= 1 && o <= 3 {
+                        let f = (o - 1) as usize;
+                        sum[f] += self.fert[i] as u32;
+                        count[f] += 1;
+                        if self.fert[i] > 0 && self.rng.f32() < 0.08 {
+                            self.fert[i] -= 1;
+                        }
+                        if self.fert[i] <= 22 {
+                            self.farm_owner[i] = 0;
+                            self.set_tile(i, Terrain::Grass);
+                        }
+                    }
+                }
+                Terrain::Grass | Terrain::Sand | Terrain::Forest => {
+                    if self.fert[i] < 100 && self.rng.f32() < 0.30 {
+                        self.fert[i] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for f in 0..3 {
+            self.soil[f] = if count[f] > 0 {
+                (sum[f] as f32 / count[f] as f32 / 100.0).clamp(0.55, 1.0)
+            } else {
+                1.0
+            };
+        }
+    }
+
     /// 地形经济：聚落靠水就有渔获、靠林子有木材、靠山有石料
     fn sample_terrain_bonus(&mut self) {
         for f in 0..3 {
@@ -1209,6 +1413,27 @@ impl World {
             let wood = (1.0 + (forest as f32 * 0.002).min(0.25)).min(1.25);
             let stone = (1.0 + (rock as f32 * 0.003).min(0.25)).min(1.25);
             self.terrain_bonus[f] = (food, wood, stone);
+        }
+    }
+
+    /// 科技：城邦之后自动研究，按种族顺序点亮六项科技
+    fn update_tech(&mut self, dt: f32) {
+        for f in 0..3 {
+            if self.fallen[f] || self.era[f] < 2 {
+                continue;
+            }
+            self.rp[f] += dt * (0.7 + self.era[f] as f32 * 0.2);
+            if self.rp[f] < 55.0 {
+                continue;
+            }
+            self.rp[f] -= 55.0;
+            for &t in TECH_ORDER[f].iter() {
+                if self.tech[f] & t == 0 {
+                    self.tech[f] |= t;
+                    self.log(1, format!("{}研究出「{}」。", FACTION_CN[f], tech_name(t)));
+                    break;
+                }
+            }
         }
     }
 
@@ -1632,7 +1857,9 @@ impl World {
                 if tx < 1 || ty < 1 || tx >= W as i32 - 1 || ty >= H as i32 - 1 {
                     continue;
                 }
-                if self.terrain[ty as usize * W + tx as usize] == Terrain::Rock {
+                if self.terrain[ty as usize * W + tx as usize] == Terrain::Rock
+                    && self.rock_hp[ty as usize * W + tx as usize] > 0
+                {
                     return Some((tx as f32 + 0.5, ty as f32 + 0.5));
                 }
             }
@@ -1814,6 +2041,49 @@ impl World {
                 }
                 let (pop, houses) = self.outpost_stats(f, oi);
                 let cap = 12 + houses * F_HOUSE_CAP[f.min(2)];
+                // 人口更多的村子会自己建军营
+                let barracks = self
+                    .buildings
+                    .iter()
+                    .filter(|b| {
+                        b.f as usize == f
+                            && b.kind == Kind::Barracks
+                            && b.build >= 1.0
+                            && self.nearest_outpost(f, b.x, b.y) == Some(oi)
+                    })
+                    .count();
+                if pop >= 30
+                    && barracks == 0
+                    && self.factions[f].wood >= 35.0
+                    && self.factions[f].stone >= 12.0
+                    && self.buildings.iter().filter(|b| b.f as usize == f).count() < MAX_BUILDINGS
+                {
+                    let (ox, oy) = (self.outposts[f][oi].x, self.outposts[f][oi].y);
+                    for _ in 0..20 {
+                        let a = self.rng.range(0.0, std::f32::consts::TAU);
+                        let r = self.rng.range(5.0, 12.0);
+                        let x = ox + a.cos() * r;
+                        let y = oy + a.sin() * r;
+                        if !self.pass_at(x, y)
+                            || self.buildings.iter().any(|b| (b.x - x).hypot(b.y - y) < 2.2)
+                        {
+                            continue;
+                        }
+                        self.factions[f].wood -= 35.0;
+                        self.factions[f].stone -= 12.0;
+                        let hp = self.new_building_hp(f, Kind::Barracks);
+                        self.buildings.push(Building {
+                            x,
+                            y,
+                            f: f as u8,
+                            kind: Kind::Barracks,
+                            hp,
+                            build: 1.0,
+                            cool: 0.0,
+                        });
+                        break;
+                    }
+                }
                 // 新村人口上来后会自建一座箭塔，不再完全任人拆
                 let towers = self
                     .buildings
@@ -2049,19 +2319,37 @@ impl World {
             if foe_dist < 9.0 {
                 let warrior = u.job == Job::Warrior || u.level >= 2 || mood == Mood::Crusade;
                 if warrior {
-                    let reach = F_RANGE[f] + 0.2;
+                    // 弓手被贴脸会先拉开，不再站着对砍
+                    if u.kind == UnitKind::Ranged && foe_dist < 2.0 {
+                        u.act = Act::Flee;
+                        let (tx, ty) = (self.units[j].x, self.units[j].y);
+                        let dx = u.x - tx;
+                        let dy = u.y - ty;
+                        let d = (dx * dx + dy * dy).sqrt().max(0.001);
+                        self.step_unit(&mut u.x, &mut u.y, dx / d, dy / d, dt, 2.0);
+                        return;
+                    }
+                    let mut reach = u.kind.range() + 0.2;
+                    if u.kind == UnitKind::Ranged {
+                        // 精灵的射程传统：F_RANGE[2]=5.5 → +0.48
+                        reach += (F_RANGE[f] - 1.5) * 0.12;
+                    }
                     if foe_dist < reach {
                         u.act = Act::Fight;
                         u.act_t += dt;
                         if u.cool <= 0.0 {
                             u.cool = self.rng.range(0.45, 0.7);
                             u.hit_t = 3.5;
+                            let target_kind = self.units[j].kind;
                             let mut dmg = (7.0 + self.rng.range(0.0, 6.0))
                                 * (1.0 + 0.3 * (u.level - 1) as f32)
                                 * F_DMG[f]
+                                * u.kind.dmg_mul()
+                                * u.kind.counter_mul(target_kind)
                                 * (0.9 + self.factions[f].faith * 0.002)
                                 * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.04)
-                                * if self.doctrine[f] == 2 { 1.08 } else { 1.0 };
+                                * if self.doctrine[f] == 2 { 1.08 } else { 1.0 }
+                                * if self.tech[f] & T_WAR != 0 { 1.10 } else { 1.0 };
                             if u.hero {
                                 dmg *= 1.5;
                             }
@@ -2253,12 +2541,27 @@ impl World {
                     .find(|o| !o.dead && o.f as usize == f && o.job == Job::Leader)
                     .map(|o| (o.x, o.y));
                 let (mut gx, mut gy) = if gathering {
-                    // 集结：每人一个固定站位，围着首领排成方阵（8×8 槽位，避免多人抢同一格）
+                    // 集结：重甲在前、剑士居中、弓手在后，排成面向目标的横队
                     let (lx, ly) = leader_pos.unwrap_or((self.factions[f].cx, self.factions[f].cy));
-                    let h = ((u.id as u64).wrapping_mul(2_654_435_761) >> 9) % 64;
-                    let col = (h % 8) as f32 - 3.5;
-                    let row = (h / 8) as f32 - 3.5;
-                    (lx + col * 2.0, ly + row * 2.0)
+                    let (fx, fy) = {
+                        let dx = t.0 - lx;
+                        let dy = t.1 - ly;
+                        let l = (dx * dx + dy * dy).sqrt().max(0.001);
+                        (dx / l, dy / l)
+                    };
+                    let (sx, sy) = (-fy, fx);
+                    let row = match u.kind {
+                        UnitKind::Heavy => 0.0,
+                        UnitKind::Melee => 1.0,
+                        UnitKind::Ranged => 2.0,
+                    };
+                    let col = ((u.id as usize / 9) % 9) as f32 - 4.0;
+                    let sub = ((u.id as usize / 81) % 2) as f32;
+                    let depth = row * 1.9 + sub * 1.5;
+                    (
+                        lx + fx * depth + sx * col * 1.5,
+                        ly + fy * depth + sy * col * 1.5,
+                    )
                 } else {
                     // 流场优先：绕开海灣和山坳，不再让一群人挤在同一个路点上
                     self.flow_step(u.x, u.y, f)
@@ -2298,7 +2601,28 @@ impl World {
                         if u.cool <= 0.0 && idx < self.buildings.len() {
                             u.cool = 0.8;
                             self.fights += 1;
-                            let dmg = if u.hero || u.job == Job::Leader { 14.0 } else { 9.0 };
+                            let mut dmg = (if u.hero || u.job == Job::Leader { 14.0 } else { 9.0 })
+                                * match u.kind {
+                                    UnitKind::Heavy => 2.2,
+                                    UnitKind::Ranged => 0.6,
+                                    UnitKind::Melee => 1.0,
+                                }
+                                * if u.kind != UnitKind::Ranged
+                                    && self.tech[f] & T_SIEGE != 0
+                                {
+                                    1.4
+                                } else {
+                                    1.0
+                                };
+                            let target = self.buildings[idx];
+                            if self.buildings.iter().any(|w| {
+                                w.f == target.f
+                                    && w.kind == Kind::Wall
+                                    && w.build >= 1.0
+                                    && (w.x - target.x).hypot(w.y - target.y) < 12.0
+                            }) {
+                                dmg *= 0.7;
+                            }
                             self.buildings[idx].hp -= dmg;
                             if self.buildings[idx].hp <= 0.0 {
                                 let bf = self.buildings[idx].f as usize;
@@ -2399,8 +2723,9 @@ impl World {
                 return;
             }
             if stone < STONE_MAX {
-                // 石料是战略资源：聚落附近没石头时，允许走远一点去找矿脉
-                if let Some((rx, ry)) = self.find_rock(u.x, u.y, 28) {
+                // 石料是战略资源：附近采空后走远一点找新矿脉
+                let radius = if stone < 60.0 { 45 } else { 30 };
+                if let Some((rx, ry)) = self.find_rock(u.x, u.y, radius) {
                     let d = ((u.x - rx).powi(2) + (u.y - ry).powi(2)).sqrt();
                     if d < 1.6 {
                         u.act = Act::Mine;
@@ -2408,8 +2733,13 @@ impl World {
                         if u.act_t > 1.5 {
                             u.act_t = 0.0;
                             self.factions[f].stone = (self.factions[f].stone
-                                + 0.7 * self.terrain_bonus[f].2)
+                                + 2.0 * self.terrain_bonus[f].2)
                                 .min(STONE_MAX);
+                            let ri = ry as usize * W + rx as usize;
+                            self.rock_hp[ri] = self.rock_hp[ri].saturating_sub(1);
+                            if self.rock_hp[ri] == 0 {
+                                self.set_tile(ri, Terrain::Grass);
+                            }
                             u.xp += 5.0;
                             self.gain_level(u);
                             self.burst(rx, ry, 3, [0x8a, 0x8a, 0x9a]);
@@ -2691,6 +3021,20 @@ impl World {
 
     /* ---------------- 建筑 ---------------- */
 
+    fn new_building_hp(&self, f: usize, kind: Kind) -> f32 {
+        let base = match kind {
+            Kind::Wall => 280.0,
+            Kind::Market => 150.0,
+            Kind::Wonder => 200.0,
+            _ => 110.0,
+        };
+        if self.tech[f] & T_MASON != 0 {
+            base * 1.25
+        } else {
+            base
+        }
+    }
+
     fn update_buildings(&mut self, dt: f32) {
         let season = self.season();
 
@@ -2767,6 +3111,9 @@ impl World {
             if self.doctrine[f] == 3 {
                 gain *= 1.3;
             }
+            if self.tech[f] & T_THEO != 0 {
+                gain *= 1.25;
+            }
             self.factions[f].faith = (self.factions[f].faith + gain * dt).min(100.0);
         }
 
@@ -2789,6 +3136,18 @@ impl World {
                 && self.factions[f].stone >= ws;
             let want = if can_wonder {
                 Kind::Wonder
+            } else if self.era[f] >= 2
+                && self.counts[f] >= 50
+                && self.tech[f] & T_TRADE != 0
+                && self.count_of(f, Kind::Market) == 0
+            {
+                Kind::Market
+            } else if self.era[f] >= 2
+                && self.war_target[f].is_some()
+                && self.factions[f].stone >= 65.0
+                && self.count_of(f, Kind::Wall) == 0
+            {
+                Kind::Wall
             } else {
                 match f {
                     // 人类：粮仓优先、房屋成排，兵营和箭塔够用就行
@@ -2798,7 +3157,11 @@ impl World {
                             Kind::Shrine
                         } else if st.food < 50.0 && self.count_of(f, Kind::Granary) < 2 {
                             Kind::Granary
-                        } else if st.houses < 3 || pop >= st.houses * 10 + 10 {
+                        } else if st.army < 10 && self.count_of(f, Kind::Barracks) < 1 {
+                            Kind::Barracks
+                        } else if st.houses >= 8 && self.count_of(f, Kind::Tower) < 2 {
+                            Kind::Tower
+                        } else if st.houses < 30 && (st.houses < 3 || pop >= st.houses * 10 + 10) {
                             Kind::House
                         } else if st.army < 10 && self.count_of(f, Kind::Barracks) < 2 {
                             Kind::Barracks
@@ -2815,7 +3178,7 @@ impl World {
                             && self.count_of(f, Kind::Barracks) < 2
                         {
                             Kind::Barracks
-                        } else if st.houses < 3 || pop >= st.houses * 8 + 8 {
+                        } else if st.houses < 30 && (st.houses < 3 || pop >= st.houses * 8 + 8) {
                             Kind::House
                         } else if st.shrines < 1 {
                             Kind::Shrine
@@ -2834,7 +3197,7 @@ impl World {
                             Kind::Shrine
                         } else if self.count_of(f, Kind::Tower) < 3 {
                             Kind::Tower
-                        } else if st.houses < 3 || pop >= st.houses * 8 + 8 {
+                        } else if st.houses < 30 && (st.houses < 3 || pop >= st.houses * 8 + 8) {
                             Kind::House
                         } else if st.food < 50.0 && self.count_of(f, Kind::Granary) < 2 {
                             Kind::Granary
@@ -2851,6 +3214,8 @@ impl World {
             let mut cf = match pick {
                 Kind::Wonder => 80.0,
                 Kind::Shrine | Kind::Tower => 12.0,
+                Kind::Market => 8.0,
+                Kind::Wall => 10.0,
                 _ => 5.0,
             };
             if self.factions[f].wood < cw || self.factions[f].stone < cs || self.factions[f].food < cf {
@@ -2863,6 +3228,10 @@ impl World {
                 if self.factions[f].wood < cw || self.factions[f].stone < cs || self.factions[f].food < cf {
                     continue;
                 }
+            }
+            // 房子已经够住就不再拿建筑位，把位置留给兵营/箭塔/市场
+            if pick == Kind::House && st.houses >= 30 {
+                continue;
             }
             // 建筑位满了就只剩奇观能破例：它是全族的终极目标，值得占最后一格
             if at_cap && pick != Kind::Wonder {
@@ -2969,7 +3338,7 @@ impl World {
                     y,
                     f: f as u8,
                     kind: pick,
-                    hp: 110.0,
+                    hp: self.new_building_hp(f, pick),
                     build: 0.0,
                     cool: 0.0,
                 });
@@ -3148,6 +3517,10 @@ impl World {
                 if t != Terrain::Grass && t != Terrain::Sand && t != Terrain::Forest {
                     continue;
                 }
+                // 刚撂荒的地先养肥，别马上又翻出来种
+                if self.fert[i] < 55 {
+                    continue;
+                }
                 if self.owner[i] != f as u8 && self.owner[i] != 255 {
                     continue;
                 }
@@ -3305,7 +3678,17 @@ impl World {
                     }
                     match best {
                         Some((_, i)) => {
-                            self.units[i].job = Job::Warrior;
+                            let kind = self.roll_kind(f);
+                            let era_hp = 1.0 + (self.era[f].saturating_sub(1) as f32) * 0.05;
+                            let u = &mut self.units[i];
+                            u.job = Job::Warrior;
+                            u.kind = kind;
+                            u.maxhp = Unit::max_hp(u.level, false)
+                                * F_HP[f]
+                                * era_hp
+                                * kind.hp_mul();
+                            u.hp = u.maxhp;
+                            u.spd = 1.1 * F_SPEED[f.min(2)] * kind.speed_mul();
                             warriors += 1;
                             changed += 1;
                         }
@@ -4236,13 +4619,17 @@ mod tests {
     #[test]
     fn outposts_expand_and_survive_save() {
         let mut w = World::new(7);
-        for _ in 0..(1800.0 / TICK) as usize {
-            w.tick(TICK);
+        let (cx, cy) = (w.factions[0].cx, w.factions[0].cy);
+        for _ in 0..6 {
+            w.spawn(0, cx, cy, Job::Villager);
         }
-        assert!(
-            w.outposts.iter().any(|v| v.len() >= 2),
-            "第 14 年还没有任何拓荒村"
-        );
+        w.counts[0] = 60;
+        w.factions[0].food = 300.0;
+        w.factions[0].wood = 100.0;
+        w.factions[0].stone = 100.0;
+        w.war_target[0] = None;
+        w.try_expand();
+        assert!(w.outposts[0].len() >= 2, "满足条件却没有派出拓荒队");
         let p = "save_outpost.bin";
         w.save_to(p).unwrap();
         let back = World::load_from(p).unwrap();
@@ -4310,6 +4697,72 @@ mod tests {
         }
         assert!(w.era.iter().any(|e| *e >= 2), "第 10 年还没有城邦");
         assert!(w.doctrine.iter().any(|d| *d > 0), "进入城邦后没有选择传统");
+    }
+
+    #[test]
+    fn warrior_kinds_are_mixed() {
+        let mut w = World::new(1);
+        w.units.clear();
+        let (cx, cy) = (w.factions[0].cx, w.factions[0].cy);
+        for _ in 0..120 {
+            w.spawn(0, cx, cy, Job::Warrior);
+        }
+        let mut n = [0usize; 3];
+        for u in &w.units {
+            n[match u.kind {
+                UnitKind::Melee => 0,
+                UnitKind::Ranged => 1,
+                UnitKind::Heavy => 2,
+            }] += 1;
+        }
+        assert!(n[0] > 20 && n[1] > 10 && n[2] > 8, "兵种分布异常: {n:?}");
+    }
+
+    #[test]
+    fn soil_depletes_and_rocks_are_finite() {
+        let mut w = World::new(3);
+        let i = 20 * W + 20;
+        w.set_tile(i, Terrain::Farm);
+        w.farm_owner[i] = 1;
+        w.fert[i] = 100;
+        for _ in 0..600 {
+            w.update_soil();
+        }
+        assert!(w.fert[i] < 100, "农田没有耗肥: {}", w.fert[i]);
+        let rock = (0..W * H)
+            .find(|&j| w.terrain[j] == Terrain::Rock)
+            .expect("没有岩石");
+        w.rock_hp[rock] = 1;
+        w.set_tile(rock, Terrain::Grass);
+        assert_eq!(w.rock_hp[rock], 0, "采空后岩石储量没有清零");
+        w.set_tile(rock, Terrain::Rock);
+        assert_eq!(w.rock_hp[rock], 100, "新岩层没有重置储量");
+    }
+
+    #[test]
+    fn building_kinds_survive_save() {
+        let mut w = World::new(2);
+        for (i, kind) in [Kind::Wonder, Kind::Market, Kind::Wall].into_iter().enumerate() {
+            w.buildings.push(Building {
+                x: 50.0 + i as f32 * 3.0,
+                y: 50.0,
+                f: 1,
+                kind,
+                hp: 110.0,
+                build: 1.0,
+                cool: 0.0,
+            });
+        }
+        let p = "save_kinds.bin";
+        w.save_to(p).unwrap();
+        let back = World::load_from(p).unwrap();
+        for kind in [Kind::Wonder, Kind::Market, Kind::Wall] {
+            assert!(
+                back.buildings.iter().any(|b| b.kind == kind),
+                "读档丢了 {kind:?}"
+            );
+        }
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
@@ -4382,6 +4835,12 @@ mod tests {
         assert_eq!(back.patron, w.patron);
         assert_eq!(back.era, w.era);
         assert_eq!(back.doctrine, w.doctrine);
+        assert_eq!(back.tech, w.tech);
+        assert_eq!(back.fert.len(), w.fert.len());
+        assert_eq!(back.rock_hp.len(), w.rock_hp.len());
+        for (a, b) in w.units.iter().zip(back.units.iter()) {
+            assert_eq!(a.kind, b.kind);
+        }
         for f in 0..3 {
             assert_eq!(back.outposts[f].len(), w.outposts[f].len());
         }

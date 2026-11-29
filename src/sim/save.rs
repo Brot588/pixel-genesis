@@ -14,7 +14,7 @@ impl World {
             b.extend_from_slice(&(by.len() as u16).to_le_bytes());
             b.extend_from_slice(by);
         }
-        b.extend_from_slice(b"PGX4");
+        b.extend_from_slice(b"PGX5");
         b.extend_from_slice(&self.seed.to_le_bytes());
         f32b(&mut b, self.age);
         f32b(&mut b, self.power);
@@ -23,6 +23,8 @@ impl World {
             b.push(*t as u8);
         }
         b.extend_from_slice(&self.farm_owner);
+        b.extend_from_slice(&self.fert);
+        b.extend_from_slice(&self.rock_hp);
         b.extend_from_slice(&(self.units.len() as u32).to_le_bytes());
         for u in &self.units {
             b.extend_from_slice(&u.id.to_le_bytes());
@@ -30,6 +32,11 @@ impl World {
             f32b(&mut b, u.y);
             b.push(u.f);
             b.push(u.job as u8);
+            b.push(match u.kind {
+                UnitKind::Melee => 0,
+                UnitKind::Ranged => 1,
+                UnitKind::Heavy => 2,
+            });
             b.push(u.level);
             f32b(&mut b, u.xp);
             f32b(&mut b, u.hp);
@@ -144,6 +151,10 @@ impl World {
         b.extend_from_slice(&self.era);
         b.extend_from_slice(&self.doctrine);
         for f in 0..3 {
+            b.extend_from_slice(&self.tech[f].to_le_bytes());
+            f32b(&mut b, self.rp[f]);
+        }
+        for f in 0..3 {
             f32b(&mut b, self.war_exhaust[f]);
             for g in 0..3 {
                 b.push(self.trade[f][g] as u8);
@@ -162,7 +173,7 @@ impl World {
     }
 
     fn load_bytes(b: &[u8]) -> Option<World> {
-        if b.len() < 8 || &b[0..4] != b"PGX4" {
+        if b.len() < 8 || &b[0..4] != b"PGX5" {
             return None;
         }
         let mut o = 4usize;
@@ -239,6 +250,14 @@ impl World {
         for _ in 0..n {
             w.farm_owner.push(u8b!());
         }
+        w.fert.clear();
+        for _ in 0..n {
+            w.fert.push(u8b!());
+        }
+        w.rock_hp.clear();
+        for _ in 0..n {
+            w.rock_hp.push(u8b!());
+        }
         w.units.clear();
         let uc = u32b!() as usize;
         for _ in 0..uc {
@@ -252,6 +271,11 @@ impl World {
                 2 => Job::Builder,
                 3 => Job::Scout,
                 _ => Job::Leader,
+            };
+            let kind = match u8b!() {
+                0 => UnitKind::Melee,
+                1 => UnitKind::Ranged,
+                _ => UnitKind::Heavy,
             };
             let level = u8b!();
             let xp = f32b!();
@@ -290,6 +314,7 @@ impl World {
                 y,
                 f,
                 job,
+                kind,
                 level,
                 xp,
                 hp,
@@ -329,7 +354,10 @@ impl World {
                 1 => Kind::Granary,
                 2 => Kind::Barracks,
                 3 => Kind::Shrine,
-                _ => Kind::Tower,
+                4 => Kind::Tower,
+                5 => Kind::Wonder,
+                6 => Kind::Market,
+                _ => Kind::Wall,
             };
             let hp = f32b!();
             let build = f32b!();
@@ -450,6 +478,10 @@ impl World {
         }
         for f in 0..3 {
             w.doctrine[f] = u8b!();
+        }
+        for f in 0..3 {
+            w.tech[f] = u16b!();
+            w.rp[f] = f32b!();
         }
         for f in 0..3 {
             w.war_exhaust[f] = f32b!();

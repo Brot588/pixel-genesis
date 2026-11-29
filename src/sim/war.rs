@@ -358,16 +358,21 @@ impl World {
                         continue;
                     }
                     if self.factions[f].rel[g] > 8.0 && self.rng.f32() < 0.25 {
-                        let fd = (self.factions[f].food * 0.05).min(25.0);
-                        let wd = (self.factions[f].wood * 0.05).min(25.0);
+                        let trade_mult = if self.tech[f] & T_TRADE != 0 { 1.5 } else { 1.0 };
+                        let fd = (self.factions[f].food * 0.05 * trade_mult).min(35.0);
+                        let wd = (self.factions[f].wood * 0.05 * trade_mult).min(35.0);
                         self.factions[f].food = (self.factions[f].food - fd).max(0.0);
-                        self.factions[g].food = (self.factions[g].food + fd).min(400.0);
+                        self.factions[g].food = (self.factions[g].food + fd).min(600.0);
                         self.factions[f].wood = (self.factions[f].wood - wd).max(0.0);
                         self.factions[g].wood = (self.factions[g].wood + wd).min(WOOD_MAX);
                         self.trade[f][g] = true;
                         self.trade[g][f] = true;
                         self.factions[f].rel[g] += 10.0;
                         self.factions[g].rel[f] += 10.0;
+                        if self.tech[f] & T_TRADE != 0 {
+                            self.factions[f].rel[g] += 2.0;
+                            self.factions[g].rel[f] += 2.0;
+                        }
                         self.log(1, format!("{}与{}签订贸易协定。", FACTION_CN[f], FACTION_CN[g]));
                     }
                 }

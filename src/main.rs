@@ -359,10 +359,10 @@ fn dump(args: &[String]) {
     println!("warriors={:?} farms={:?}", army, farms);
     // 建筑构成：按族统计六类建筑（含在建），并标出奇观开工/进度
     {
-        let names = ["房", "仓", "兵", "龛", "塔", "奇"];
+        let names = ["房", "仓", "兵", "龛", "塔", "奇", "市", "墙"];
         let mut line = String::from("buildings");
         for f in 0..3 {
-            let mut n = [0usize; 6];
+            let mut n = [0usize; 8];
             let mut wb = 0.0f32;
             for b in world.buildings.iter().filter(|b| b.f as usize == f) {
                 let k = match b.kind {
@@ -375,6 +375,8 @@ fn dump(args: &[String]) {
                         wb = b.build;
                         5
                     }
+                    sim::Kind::Market => 6,
+                    sim::Kind::Wall => 7,
                 };
                 n[k] += 1;
             }
@@ -419,6 +421,16 @@ fn dump(args: &[String]) {
         let deer = world.animals.iter().filter(|a| a.kind == sim::AnimalKind::Deer).count();
         let wolves = world.animals.iter().filter(|a| a.kind == sim::AnimalKind::Wolf).count();
         println!("wild deer={deer} wolves={wolves} doctrine={:?}", world.doctrine);
+        let mut kinds = [[0usize; 3]; 3];
+        for u in world.units.iter().filter(|u| !u.dead && u.job == sim::Job::Warrior) {
+            let k = match u.kind {
+                sim::UnitKind::Melee => 0,
+                sim::UnitKind::Ranged => 1,
+                sim::UnitKind::Heavy => 2,
+            };
+            kinds[u.f as usize][k] += 1;
+        }
+        println!("tech={:?} kinds={:?}", world.tech, kinds);
     }
     {
         let dist: Vec<Option<f32>> = (0..3)
@@ -1001,7 +1013,7 @@ async fn game(
                 if u.hero {
                     title = format!("{} · {}", world.hero_title(u), u.level);
                 } else {
-                    title = format!("{}  Lv{}", u.job.name(), u.level);
+                    title = format!("{} · {}  Lv{}", u.job.name(), u.kind.name(), u.level);
                 }
                 sub = format!("{}  击杀 {}", sim::FACTION_CN[u.f as usize], u.kills);
                 bar = Some((u.hp / u.maxhp).clamp(0.0, 1.0));
@@ -1061,7 +1073,7 @@ async fn game(
                     let title = if u.hero {
                         format!("{} · Lv{}", world.hero_title(&u), u.level)
                     } else {
-                        format!("{}  Lv{}", u.job.name(), u.level)
+                        format!("{} · {}  Lv{}", u.job.name(), u.kind.name(), u.level)
                     };
                     ui.draw(&title, bx2 + 10.0, by2 + 7.0, 12.0, TEXT);
                     ui.draw(
@@ -1427,7 +1439,13 @@ async fn game(
                 3 => "信仰",
                 _ => "未定",
             };
-            ui.draw(&format!("首领 {}  ·  {}", lname, doc), dx + 12.0, dy + 30.0, 10.0, DIM);
+            ui.draw(
+                &format!("首领 {}  ·  {}  ·  科技 {}", lname, doc, world.tech[f].count_ones()),
+                dx + 12.0,
+                dy + 30.0,
+                10.0,
+                DIM,
+            );
             let st = &world.stats[f];
             ui.draw(
                 &format!(
