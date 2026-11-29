@@ -14,7 +14,7 @@ impl World {
             b.extend_from_slice(&(by.len() as u16).to_le_bytes());
             b.extend_from_slice(by);
         }
-        b.extend_from_slice(b"PGX3");
+        b.extend_from_slice(b"PGX4");
         b.extend_from_slice(&self.seed.to_le_bytes());
         f32b(&mut b, self.age);
         f32b(&mut b, self.power);
@@ -85,6 +85,15 @@ impl World {
             f32b(&mut b, fc.cy);
             b.extend_from_slice(&fc.kills.to_le_bytes());
         }
+        for f in 0..3 {
+            b.extend_from_slice(&(self.outposts[f].len() as u32).to_le_bytes());
+            for o in &self.outposts[f] {
+                f32b(&mut b, o.x);
+                f32b(&mut b, o.y);
+                f32b(&mut b, o.founded);
+                strb(&mut b, &o.name);
+            }
+        }
         b.extend_from_slice(&(self.log.len() as u32).to_le_bytes());
         for e in &self.log {
             b.extend_from_slice(&e.year.to_le_bytes());
@@ -130,6 +139,14 @@ impl World {
         b.extend_from_slice(&self.next_id.to_le_bytes());
         b.extend_from_slice(&self.goal_year.to_le_bytes());
         b.extend_from_slice(&self.wonder_owner.to_le_bytes());
+        b.push(self.patron);
+        b.extend_from_slice(&self.era);
+        for f in 0..3 {
+            f32b(&mut b, self.war_exhaust[f]);
+            for g in 0..3 {
+                b.push(self.trade[f][g] as u8);
+            }
+        }
         let mut file = std::fs::File::create(path)?;
         file.write_all(&b)
     }
@@ -143,7 +160,7 @@ impl World {
     }
 
     fn load_bytes(b: &[u8]) -> Option<World> {
-        if b.len() < 8 || &b[0..4] != b"PGX3" {
+        if b.len() < 8 || &b[0..4] != b"PGX4" {
             return None;
         }
         let mut o = 4usize;
@@ -347,6 +364,25 @@ impl World {
             w.factions[f].cy = f32b!();
             w.factions[f].kills = u32b!();
         }
+        for f in 0..3 {
+            w.outposts[f].clear();
+            let oc = u32b!() as usize;
+            for _ in 0..oc {
+                let x = f32b!();
+                let y = f32b!();
+                let founded = f32b!();
+                let name = strb!();
+                w.outposts[f].push(Outpost {
+                    x,
+                    y,
+                    name,
+                    founded,
+                    house_t: 0.0,
+                });
+            }
+            w.farm_plan[f] = (0..w.outposts[f].len()).map(|_| Vec::new()).collect();
+            w.farm_quota[f] = vec![0; w.outposts[f].len()];
+        }
         w.log.clear();
         let lc = u32b!() as usize;
         for _ in 0..lc {
@@ -405,6 +441,16 @@ impl World {
         w.next_id = u32b!();
         w.goal_year = u32b!();
         w.wonder_owner = u8b!();
+        w.patron = u8b!();
+        for f in 0..3 {
+            w.era[f] = u8b!();
+        }
+        for f in 0..3 {
+            w.war_exhaust[f] = f32b!();
+            for g in 0..3 {
+                w.trade[f][g] = u8b!() != 0;
+            }
+        }
         w.age = age;
         w.power = power;
         w.dirty_all = true;

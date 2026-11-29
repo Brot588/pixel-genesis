@@ -21,7 +21,9 @@ impl World {
         self.deaths = 0;
         self.known = vec![Vec::new(); 3];
         self.farm_plan = [Vec::new(), Vec::new(), Vec::new()];
-        self.farm_quota = [0; 3];
+        self.farm_quota = [Vec::new(), Vec::new(), Vec::new()];
+        self.outposts = [Vec::new(), Vec::new(), Vec::new()];
+        self.expand_t = 20.0;
         self.plan_t = 2.0;
         self.plan_log_t = [0.0; 3];
         self.war_target = [None; 3];
@@ -389,6 +391,12 @@ impl World {
     }
 
 
+    fn place_stem(&mut self) -> String {
+        let a = NAME_A[self.rng.below(NAME_A.len())];
+        let b = NAME_B[self.rng.below(NAME_B.len())];
+        format!("{a}{b}")
+    }
+
     pub(crate) fn seed_factions(&mut self) {
         let mut spots: Vec<(f32, f32)> = Vec::new();
         let mut guard = 0;
@@ -419,6 +427,16 @@ impl World {
         for (f, spot) in spots.iter().enumerate() {
             self.factions[f].cx = spot.0;
             self.factions[f].cy = spot.1;
+            let cap_name = format!("{}城", self.place_stem());
+            self.outposts[f].push(Outpost {
+                x: spot.0,
+                y: spot.1,
+                name: cap_name,
+                founded: 0.0,
+                house_t: 0.0,
+            });
+            self.farm_plan[f].push(Vec::new());
+            self.farm_quota[f].push(0);
             // 开局人少，而且散在聚落周围一圈，不是挤在一个点上
             for _ in 0..4 {
                 if let Some((x, y)) = self.free_spot(spot.0, spot.1, 2.4, 8.5) {

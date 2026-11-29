@@ -340,13 +340,38 @@ impl World {
             let food = self.factions[f].food;
 
             if self.war_target[f].is_some() {
-                if army < 5 || food < 12.0 {
+                if army < 5 || food < 12.0 || self.war_exhaust[f] > 100.0 {
                     self.stand_down(f, 60.0);
                     self.log(1, format!("{}议会决定停战，撤军回城。", FACTION_CN[f]));
                 }
                 continue;
             }
 
+            // 贸易协定：关系回暖的台阶，也让结盟不再完全不可达
+            if self.age > 2.0 * YEAR && self.war_target[f].is_none() {
+                for g in 0..3 {
+                    if g == f
+                        || self.alliance[f][g]
+                        || self.trade[f][g]
+                        || self.war_target[g].is_some()
+                    {
+                        continue;
+                    }
+                    if self.factions[f].rel[g] > 8.0 && self.rng.f32() < 0.25 {
+                        let fd = (self.factions[f].food * 0.05).min(25.0);
+                        let wd = (self.factions[f].wood * 0.05).min(25.0);
+                        self.factions[f].food = (self.factions[f].food - fd).max(0.0);
+                        self.factions[g].food = (self.factions[g].food + fd).min(400.0);
+                        self.factions[f].wood = (self.factions[f].wood - wd).max(0.0);
+                        self.factions[g].wood = (self.factions[g].wood + wd).min(WOOD_MAX);
+                        self.trade[f][g] = true;
+                        self.trade[g][f] = true;
+                        self.factions[f].rel[g] += 10.0;
+                        self.factions[g].rel[f] += 10.0;
+                        self.log(1, format!("{}与{}签订贸易协定。", FACTION_CN[f], FACTION_CN[g]));
+                    }
+                }
+            }
             // —— 外交 ——
             // 结盟很贵：要多年和平、双方好感 > 40，而且每族最多一个盟友。
             // 原来的 12 点门槛会让三族在第 2 年就互相结盟，世界直接失去冲突。
@@ -357,10 +382,11 @@ impl World {
                     }
                     let f_allies = self.alliance[f].iter().filter(|a| **a).count();
                     let g_allies = self.alliance[g].iter().filter(|a| **a).count();
+                    let warm = |a: f32, b: f32| a > 40.0 && b > 40.0
+                        || (self.trade[f][g] && a > 25.0 && b > 25.0);
                     if f_allies == 0
                         && g_allies == 0
-                        && self.factions[f].rel[g] > 40.0
-                        && self.factions[g].rel[f] > 40.0
+                        && warm(self.factions[f].rel[g], self.factions[g].rel[f])
                         && self.war_target[f].is_none()
                         && self.war_target[g].is_none()
                     {

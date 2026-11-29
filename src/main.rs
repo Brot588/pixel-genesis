@@ -407,6 +407,14 @@ fn dump(args: &[String]) {
         world.army_wp,
         world.army_size
     );
+    println!(
+        "era={:?} outposts={:?} patron={} trade={:?} exhaust={:?}",
+        world.era,
+        world.outposts.iter().map(|v| v.len()).collect::<Vec<_>>(),
+        world.patron,
+        world.trade,
+        world.war_exhaust
+    );
     {
         let dist: Vec<Option<f32>> = (0..3)
             .map(|f| {
@@ -577,6 +585,7 @@ async fn game(
         .and_then(|v| v.parse().ok());
     let mut victory_seen = shot.is_some();
     let mut timeout_seen = shot.is_some();
+    let mut defeat_seen = shot.is_some();
     let mut alert: Option<(String, f32, u8)> = None;
     let mut seen_seq = world.log_seq;
     let mut autosave_t = 60.0f32;
@@ -943,6 +952,28 @@ async fn game(
             }
         }
 
+        /* 聚落名字：放大到能看清村庄时显示 */
+        if cam.z >= 0.65 {
+            let a = ((cam.z - 0.6) * 1.6).clamp(0.0, 0.85);
+            for f in 0..3 {
+                let c = sim::FACTION_BODY[f];
+                let col = Color::new(
+                    c[0] as f32 / 255.0,
+                    c[1] as f32 / 255.0,
+                    c[2] as f32 / 255.0,
+                    a,
+                );
+                for o in &world.outposts[f] {
+                    let px = ox + (o.x * sim::TILE as f32 - cam.x) * cam.z * scale;
+                    let py = oy + (o.y * sim::TILE as f32 - cam.y) * cam.z * scale;
+                    if px < ox + 20.0 || px > ox + dw - 20.0 || py < oy + 10.0 || py > oy + dh {
+                        continue;
+                    }
+                    ui.centered(&o.name, px, py - 10.0, 10.0, col);
+                }
+            }
+        }
+
         /* 悬停卡片 */
         if let Some((hx, hy)) = hover {
             let fx = hx as f32 + 0.5;
@@ -1077,6 +1108,12 @@ async fn game(
         draw_rectangle(left - 6.0, TOP_H * 0.5 - 8.0, ui.width(&speed_label, 11.0) + 12.0, 16.0, Color::new(0.09, 0.09, 0.13, 1.0));
         ui.mid(&speed_label, left, TOP_H * 0.5, 11.0, if paused { BAD } else { DIM });
         left += ui.width(&speed_label, 11.0) + 18.0;
+        if world.patron != 255 {
+            let p = world.patron as usize;
+            let label = format!("主保 {}", sim::FACTION_CN[p]);
+            ui.mid(&label, left, TOP_H * 0.5, 10.0, GOLD);
+            left += ui.width(&label, 10.0) + 16.0;
+        }
         ui.mid(
             "空格暂停 · Tab 编年史",
             left,
@@ -1355,7 +1392,17 @@ async fn game(
             let col = Color::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0);
             draw_rectangle(dx + 12.0, dy + 12.0, 8.0, 8.0, col);
             ui.draw(
-                &format!("{}  人口 {}", sim::FACTION_CN[f], world.counts[f]),
+                &format!(
+                    "{}  人口 {} · 聚落 {} · {}",
+                    sim::FACTION_CN[f],
+                    world.counts[f],
+                    world.outposts[f].len(),
+                    match world.era[f] {
+                        3 => "王国",
+                        2 => "城邦",
+                        _ => "氏族",
+                    }
+                ),
                 dx + 26.0,
                 dy + 8.0,
                 13.0,
@@ -1457,19 +1504,49 @@ async fn game(
             ui.centered(&toast.msg, cx, ty0 + 7.0, 13.0, Color::new(1.0, 0.72, 0.72, 1.0));
         }
 
-        if world.wonder_owner != 255 && !victory_seen {
+        let stats_line = format!(
+            "\n\n人口 {}/{}/{}   ·   交战 {}   ·   阵亡 {}",
+            world.counts[0], world.counts[1], world.counts[2], world.fights, world.deaths
+        );
+        if world.patron != 255 && world.fallen[world.patron as usize] && !defeat_seen {
+            defeat_seen = true;
+            let p = world.patron as usize;
+            overlay = Some(format!(
+                "★ 信仰断绝 ★\n你庇护的 {} 已经灭亡。\n众神沉默，世界继续转动。{stats_line}\n\n按 Enter 继续旁观",
+                sim::FACTION_CN[p]
+            ));
+        } else if world.wonder_owner != 255 && !victory_seen {
             victory_seen = true;
             sfx.chime();
             let f = world.wonder_owner as usize;
-            overlay = Some(format!(
-                "★ 奇观落成 ★\n{} 在 第{}年 建成了奇迹，\n世界从此属于他们。\n\n按 Enter 继续旁观",
-                sim::FACTION_CN[f],
-                world.year()
-            ));
+            let body = if world.patron != 255 {
+                let p = world.patron as usize;
+                if p == f {
+                    format!(
+                        "★ 奇观落成 ★\n你的主保文明 {} 在 第{}年 建成了奇迹，\n世界从此归于你的信仰。\n\n按 Enter 继续旁观",
+                        sim::FACTION_CN[f],
+                        world.year()
+                    )
+                } else {
+                    format!(
+                        "★ 奇观落成 ★\n你的主保 {} 没能走到最后。\n{} 在 第{}年 抢先建成奇迹。\n\n按 Enter 继续旁观",
+                        sim::FACTION_CN[p],
+                        sim::FACTION_CN[f],
+                        world.year()
+                    )
+                }
+            } else {
+                format!(
+                    "★ 奇观落成 ★\n{} 在 第{}年 建成了奇迹，\n世界从此属于他们。\n\n按 Enter 继续旁观",
+                    sim::FACTION_CN[f],
+                    world.year()
+                )
+            };
+            overlay = Some(format!("{body}{stats_line}"));
         } else if !timeout_seen && world.year() > world.goal_year && world.wonder_owner == 255 {
             timeout_seen = true;
             overlay = Some(format!(
-                "时间到\n第{}年过去了，没有任何文明建成奇观。\n\n按 Enter 继续旁观",
+                "时间到\n第{}年过去了，没有任何文明建成奇观。{stats_line}\n\n按 Enter 继续旁观",
                 world.goal_year
             ));
         }

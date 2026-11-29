@@ -18,8 +18,8 @@ pub const MAX_ANIMALS: usize = 70;
 pub const MAX_BUILDINGS: usize = 40;
 pub const POWER_MAX: f32 = 100.0;
 /// 木料与石料是"囤积型"资源：到顶就停止采集，把人力让给别的事
-pub const WOOD_MAX: f32 = 420.0;
-pub const STONE_MAX: f32 = 320.0;
+pub const WOOD_MAX: f32 = 600.0;
+pub const STONE_MAX: f32 = 480.0;
 pub const TICK: f32 = 1.0 / 30.0;
 pub const CELL: f32 = 4.0;
 pub const GC: usize = (W as f32 / CELL) as usize;
@@ -195,6 +195,17 @@ pub struct Continent {
     pub x: f32,
     pub y: f32,
     pub area: usize,
+}
+
+/// 聚落：一族可以在大陆上扩张出多个村子，而不只是首都一个点
+#[derive(Clone)]
+pub struct Outpost {
+    pub x: f32,
+    pub y: f32,
+    pub name: String,
+    #[allow(dead_code)]
+    pub founded: f32,
+    pub house_t: f32,
 }
 
 pub const NAME_A: [&str; 12] = ["北", "寒", "灰", "铁", "苍", "长", "赤", "云", "龙", "雾", "白", "黑"];
@@ -499,6 +510,8 @@ pub struct World {
     flow_t: [f32; 3],
     flow_dst: [Option<(u16, u16)>; 3],
     pub peace_t: [f32; 3],
+    pub war_exhaust: [f32; 3],
+    pub trade: [[bool; 3]; 3],
     pub alliance: [[bool; 3]; 3],
     pub fallen: [bool; 3],
     pub ambition: [f32; 3],
@@ -517,10 +530,19 @@ pub struct World {
     pub goals: Vec<Goal>,
     pub goal_year: u32,
     pub wonder_owner: u8,
+    /// 主保文明：玩家第一次降下祝福时选定，决定谁是"你的文明"
+    pub patron: u8,
+    /// 时代：1 氏族 / 2 城邦 / 3 王国
+    pub era: [u8; 3],
+    /// 地形加成：粮食/木材/石料（1.0 = 无加成）
+    pub terrain_bonus: [(f32, f32, f32); 3],
     /// 议会规划出的待开垦农田（地块坐标），农夫按计划去开垦，而不是各自乱找
-    pub farm_plan: [Vec<(u16, u16)>; 3],
+    pub farm_plan: [Vec<Vec<(u16, u16)>>; 3],
     /// 议会决定的务农人数上限（其余农夫去砍树/采矿/施工）
-    pub farm_quota: [usize; 3],
+    pub farm_quota: [Vec<usize>; 3],
+    /// 每族的聚落列表[0]是首都；扩张出的村子也在这里
+    pub outposts: [Vec<Outpost>; 3],
+    expand_t: f32,
     plan_t: f32,
     plan_log_t: [f32; 3],
     next_id: u32,
@@ -591,6 +613,8 @@ impl World {
             flow_t: [0.0; 3],
             flow_dst: [None; 3],
             peace_t: [0.0; 3],
+            war_exhaust: [0.0; 3],
+            trade: [[false; 3]; 3],
             alliance: [[false; 3]; 3],
             fallen: [false; 3],
             ambition: [0.5; 3],
@@ -609,8 +633,13 @@ impl World {
             goals: Vec::new(),
             goal_year: 25,
             wonder_owner: 255,
+            patron: 255,
+            era: [1; 3],
+            terrain_bonus: [(1.0, 1.0, 1.0); 3],
             farm_plan: [Vec::new(), Vec::new(), Vec::new()],
-            farm_quota: [0; 3],
+            farm_quota: [Vec::new(), Vec::new(), Vec::new()],
+            outposts: [Vec::new(), Vec::new(), Vec::new()],
+            expand_t: 20.0,
             plan_t: 2.0,
             plan_log_t: [0.0; 3],
             next_id: 0,
@@ -689,6 +718,7 @@ impl World {
         let a = self.rng.range(0.0, std::f32::consts::TAU);
         self.next_id += 1;
         let uid = self.next_id;
+        let era_hp = 1.0 + (self.era[f].saturating_sub(1) as f32) * 0.05;
         self.units.push(Unit {
             id: uid,
             x,
@@ -697,8 +727,8 @@ impl World {
             job,
             level: 1,
             xp: 0.0,
-            hp: Unit::max_hp(1, false) * F_HP[f],
-            maxhp: Unit::max_hp(1, false) * F_HP[f],
+            hp: Unit::max_hp(1, false) * F_HP[f] * era_hp,
+            maxhp: Unit::max_hp(1, false) * F_HP[f] * era_hp,
             dir: a,
             dir_t: 0.0,
             spd: 1.1 * F_SPEED[f.min(2)],
@@ -832,6 +862,7 @@ impl World {
         for f in 0..3 {
             if self.war_target[f].is_some() {
                 self.war_t[f] += dt;
+                self.war_exhaust[f] += dt;
                 // 军队士气崩了也收兵
                 if self.war_t[f] > 20.0 && self.army_size[f] > 0 {
                     let mut sum = 0.0;
@@ -898,6 +929,7 @@ impl World {
         self.update_flows(dt);
         self.update_units(dt);
         self.council(dt);
+        self.update_eras();
         self.check_goals();
         self.check_fallen();
         for f in 0..3 {
@@ -913,6 +945,21 @@ impl World {
         self.random_events(dt);
         self.sample_history(dt);
         self.power_regen(dt);
+        // 贸易/纳贡/事件都可能凭空加资源，统一夹回上限，避免出现 1100 木这种怪数
+        for f in 0..3 {
+            self.factions[f].wood = self.factions[f].wood.min(WOOD_MAX);
+            self.factions[f].stone = self.factions[f].stone.min(STONE_MAX);
+        }
+        self.expand_t -= dt;
+        if self.expand_t <= 0.0 {
+            self.expand_t = 20.0;
+            self.try_expand();
+        }
+        for f in 0..3 {
+            for o in self.outposts[f].iter_mut() {
+                o.house_t = (o.house_t - dt).max(0.0);
+            }
+        }
         self.plan_t -= dt;
         if self.plan_t <= 0.0 {
             self.plan_t = 4.0;
@@ -930,6 +977,7 @@ impl World {
         if self.land_t <= 0.0 {
             self.land_t = 1.0;
             self.rebuild_land();
+            self.sample_terrain_bonus();
         }
         self.weather_t -= dt;
         if self.weather_t <= 0.0 {
@@ -1018,7 +1066,7 @@ impl World {
 
             // 只有真的有人在田里，才有收成：按议会安排的务农人数封顶；
             // 快断粮时全族下田救急。
-            let planned_workers = (self.farm_quota[f].max(1) as f32) * 1.8;
+            let planned_workers = ((self.farm_quota[f].iter().sum::<usize>()).max(1) as f32) * 1.8;
             let emergency = (self.stats[f].farmers.max(1) as f32) * 1.7;
             let cap_workers = if self.factions[f].food < 12.0 { emergency } else { planned_workers };
             let worked = farms.min(cap_workers);
@@ -1027,6 +1075,8 @@ impl World {
             produce += pop * 0.0035;
             // 信仰影响收成：被神祝福的文明更会种地，被天雷吓怕的文明会怠工
             produce *= 0.85 + self.factions[f].faith * 0.003;
+            produce *= 1.0 + (self.era[f].saturating_sub(1) as f32) * 0.06;
+            produce *= self.terrain_bonus[f].0;
             if self.plague > 0.0 {
                 produce *= 0.6;
             }
@@ -1106,6 +1156,7 @@ impl World {
         self.army_wp[f] = 0;
         self.wp_t[f] = 0.0;
         self.peace_t[f] = self.peace_t[f].max(truce);
+        self.war_exhaust[f] = 0.0;
         for g in 0..3 {
             if g != f {
                 self.factions[f].rel[g] = (self.factions[f].rel[g] + 22.0).max(-60.0);
@@ -1124,8 +1175,64 @@ impl World {
         true
     }
 
-    /// 奇观完工即胜利。收尾必须集中检查：工匠收尾和工地自动成型是两条路径，
-    /// 只在工匠那条路上判胜会漏掉自动完工的奇观（历史上真的漏过）。
+    /// 地形经济：聚落靠水就有渔获、靠林子有木材、靠山有石料
+    fn sample_terrain_bonus(&mut self) {
+        for f in 0..3 {
+            let mut water = 0usize;
+            let mut forest = 0usize;
+            let mut rock = 0usize;
+            for o in &self.outposts[f] {
+                for dy in -10..=10i32 {
+                    for dx in -10..=10i32 {
+                        let nx = o.x as i32 + dx;
+                        let ny = o.y as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= W as i32 || ny >= H as i32 {
+                            continue;
+                        }
+                        match self.terrain[ny as usize * W + nx as usize] {
+                            Terrain::Water => water += 1,
+                            Terrain::Forest => forest += 1,
+                            Terrain::Rock => rock += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let food = (1.0 + (water as f32 * 0.0015).min(0.15)).min(1.15);
+            let wood = (1.0 + (forest as f32 * 0.002).min(0.25)).min(1.25);
+            let stone = (1.0 + (rock as f32 * 0.003).min(0.25)).min(1.25);
+            self.terrain_bonus[f] = (food, wood, stone);
+        }
+    }
+
+    /// 时代推进：人口、神龛、箭塔达到门槛就进入下一时代
+    fn update_eras(&mut self) {
+        for f in 0..3 {
+            if self.fallen[f] {
+                continue;
+            }
+            let pop = self.counts[f];
+            let shrines = self.stats[f].shrines;
+            let towers = self.count_of(f, Kind::Tower);
+            let e = if self.year() >= 15 && pop >= 100 && shrines >= 3 {
+                3
+            } else if pop >= 60 && (shrines >= 2 || towers >= 2) {
+                2
+            } else {
+                1
+            };
+            if e > self.era[f] {
+                self.era[f] = e;
+                let name = match e {
+                    3 => "王国",
+                    2 => "城邦",
+                    _ => "氏族",
+                };
+                self.log(1, format!("{}进入{}时代。", FACTION_CN[f], name));
+            }
+        }
+    }
+
     fn check_wonder(&mut self) {
         if self.wonder_owner != 255 {
             return;
@@ -1304,37 +1411,43 @@ impl World {
         for k in 0..3 {
             // 轮换起始顺序，避免总是 0 号族抢到争议地块
             let f = (k + self.land_rot) % 3;
-            let cxi = (self.factions[f].cx as i32).clamp(0, W as i32 - 1);
-            let cyi = (self.factions[f].cy as i32).clamp(0, H as i32 - 1);
-            let mut nb = 0usize;
-            for b in &self.buildings {
-                if b.f as usize != f {
-                    continue;
-                }
-                nb += 1;
-                let bx = (b.x as i32).clamp(0, W as i32 - 1);
-                let by = (b.y as i32).clamp(0, H as i32 - 1);
-                for x in bx.min(cxi)..=bx.max(cxi) {
-                    want[by as usize * W + x as usize] = true;
-                }
-                for y in by.min(cyi)..=by.max(cyi) {
-                    want[y as usize * W + cxi as usize] = true;
-                }
-            }
-            let radius = (5.0 + nb as f32 * 0.5).min(15.0) as i32;
-            for y in (cyi - radius).max(0)..=(cyi + radius).min(H as i32 - 1) {
-                for x in (cxi - radius).max(0)..=(cxi + radius).min(W as i32 - 1) {
-                    let dx = x - cxi;
-                    let dy = y - cyi;
-                    if dx * dx + dy * dy > radius * radius {
+            for oi in 0..self.outposts[f].len() {
+                let (ox, oy) = (self.outposts[f][oi].x, self.outposts[f][oi].y);
+                let cxi = (ox as i32).clamp(0, W as i32 - 1);
+                let cyi = (oy as i32).clamp(0, H as i32 - 1);
+                let mut nb = 0usize;
+                for b in &self.buildings {
+                    if b.f as usize != f {
                         continue;
                     }
-                    let i = y as usize * W + x as usize;
-                    if !self.terrain[i].passable() && self.terrain[i] != Terrain::Road {
+                    if self.nearest_outpost(f, b.x, b.y) != Some(oi) {
                         continue;
                     }
-                    if owners[i] == 255 {
-                        owners[i] = f as u8;
+                    nb += 1;
+                    let bx = (b.x as i32).clamp(0, W as i32 - 1);
+                    let by = (b.y as i32).clamp(0, H as i32 - 1);
+                    for x in bx.min(cxi)..=bx.max(cxi) {
+                        want[by as usize * W + x as usize] = true;
+                    }
+                    for y in by.min(cyi)..=by.max(cyi) {
+                        want[y as usize * W + cxi as usize] = true;
+                    }
+                }
+                let radius = (5.0 + nb as f32 * 0.5).min(13.0) as i32;
+                for y in (cyi - radius).max(0)..=(cyi + radius).min(H as i32 - 1) {
+                    for x in (cxi - radius).max(0)..=(cxi + radius).min(W as i32 - 1) {
+                        let dx = x - cxi;
+                        let dy = y - cyi;
+                        if dx * dx + dy * dy > radius * radius {
+                            continue;
+                        }
+                        let i = y as usize * W + x as usize;
+                        if !self.terrain[i].passable() && self.terrain[i] != Terrain::Road {
+                            continue;
+                        }
+                        if owners[i] == 255 {
+                            owners[i] = f as u8;
+                        }
                     }
                 }
             }
@@ -1508,10 +1621,225 @@ impl World {
         None
     }
 
+    /// 最近的自家聚落（首都或拓荒村）
+    fn nearest_outpost(&self, f: usize, x: f32, y: f32) -> Option<usize> {
+        let mut best = f32::MAX;
+        let mut out = None;
+        for (i, o) in self.outposts[f].iter().enumerate() {
+            let d = (o.x - x).powi(2) + (o.y - y).powi(2);
+            if d < best {
+                best = d;
+                out = Some(i);
+            }
+        }
+        out
+    }
+
+    /// 聚落本地人口与房屋数（按"离哪个聚落最近"归属）
+    fn outpost_stats(&self, f: usize, oi: usize) -> (usize, usize) {
+        let Some(o) = self.outposts[f].get(oi) else {
+            return (0, 0);
+        };
+        let mut pop = 0;
+        for u in self.units.iter().filter(|u| !u.dead && u.f as usize == f) {
+            let mut near = 0usize;
+            let mut nd = f32::MAX;
+            for (i, p) in self.outposts[f].iter().enumerate() {
+                let d = (p.x - u.x).powi(2) + (p.y - u.y).powi(2);
+                if d < nd {
+                    nd = d;
+                    near = i;
+                }
+            }
+            if near == oi {
+                pop += 1;
+            }
+        }
+        let mut houses = 0;
+        for b in self.buildings.iter().filter(|b| b.f as usize == f && b.kind == Kind::House && b.build >= 1.0) {
+            let mut near = 0usize;
+            let mut nd = f32::MAX;
+            for (i, p) in self.outposts[f].iter().enumerate() {
+                let d = (p.x - b.x).powi(2) + (p.y - b.y).powi(2);
+                if d < nd {
+                    nd = d;
+                    near = i;
+                }
+            }
+            if near == oi {
+                houses += 1;
+            }
+        }
+        let _ = o;
+        (pop, houses)
+    }
+
+    /// 拓荒与村子自治：人口够、粮食有余、没打仗时，派出一队人去远处建新聚落
+    fn try_expand(&mut self) {
+        for f in 0..3 {
+            if self.fallen[f] || self.outposts[f].len() >= 3 {
+                continue;
+            }
+            if self.counts[f] < 60 {
+                continue;
+            }
+            if self.war_target[f].is_some() && self.factions[f].food < 200.0 {
+                continue;
+            }
+            if self.buildings.iter().filter(|b| b.f as usize == f).count() + 3 > MAX_BUILDINGS {
+                continue;
+            }
+            if self.factions[f].food < 150.0
+                || self.factions[f].wood < 60.0
+                || self.factions[f].stone < 40.0
+            {
+                continue;
+            }
+            let cap = self.outposts[f][0].clone();
+            let mut site = None;
+            for _ in 0..90 {
+                let a = self.rng.range(0.0, std::f32::consts::TAU);
+                let r = self.rng.range(40.0, 85.0);
+                let x = cap.x + a.cos() * r;
+                let y = cap.y + a.sin() * r;
+                if x < 10.0 || y < 10.0 || x >= W as f32 - 10.0 || y >= H as f32 - 10.0 {
+                    continue;
+                }
+                if !self.pass_at(x, y) || !self.pass_at(x + 2.0, y) || !self.pass_at(x, y + 2.0) {
+                    continue;
+                }
+                let too_close = (0..3).any(|g| {
+                    self.outposts[g]
+                        .iter()
+                        .any(|o| (o.x - x).powi(2) + (o.y - y).powi(2) < 30.0 * 30.0)
+                });
+                if too_close {
+                    continue;
+                }
+                site = Some((x, y));
+                break;
+            }
+            let Some((x, y)) = site else { continue };
+            // 从首都附近抽 4 村民 + 1 工匠
+            let mut movers: Vec<usize> = Vec::new();
+            for (i, u) in self.units.iter().enumerate() {
+                if u.dead || u.f as usize != f || u.hero || u.job == Job::Leader {
+                    continue;
+                }
+                if u.job == Job::Villager || u.job == Job::Builder {
+                    if (u.x - cap.x).powi(2) + (u.y - cap.y).powi(2) < 22.0 * 22.0 {
+                        movers.push(i);
+                    }
+                }
+                if movers.len() >= 5 {
+                    break;
+                }
+            }
+            if movers.len() < 4 {
+                continue;
+            }
+            for (k, &i) in movers.iter().enumerate() {
+                let a = k as f32 * 1.7;
+                let nx = x + a.cos() * (1.5 + (k % 3) as f32);
+                let ny = y + a.sin() * (1.5 + (k % 3) as f32);
+                if self.pass_at(nx, ny) {
+                    self.units[i].x = nx;
+                    self.units[i].y = ny;
+                    self.units[i].act = Act::Idle;
+                }
+            }
+            self.factions[f].wood -= 60.0;
+            self.factions[f].stone -= 40.0;
+            self.factions[f].food = (self.factions[f].food - 20.0).max(0.0);
+            let stem = format!("{}{}", NAME_A[self.rng.below(12)], NAME_B[self.rng.below(10)]);
+            let name = format!("{stem}村");
+            self.outposts[f].push(Outpost {
+                x,
+                y,
+                name: name.clone(),
+                founded: self.age,
+                house_t: 30.0,
+            });
+            self.farm_plan[f].push(Vec::new());
+            self.farm_quota[f].push(0);
+            //  starter kit：一间房 + 粮仓 + 神龛，让新村能自己站住
+            for (dx, dy, kind, cost) in [
+                (1.0f32, 0.0f32, Kind::House, 0.0),
+                (-2.0, 1.0, Kind::Granary, 0.0),
+                (0.0, 2.0, Kind::Shrine, 0.0),
+            ] {
+                let _ = cost;
+                if self.pass_at(x + dx, y + dy) {
+                    self.buildings.push(Building {
+                        x: x + dx,
+                        y: y + dy,
+                        f: f as u8,
+                        kind,
+                        hp: 110.0,
+                        build: 1.0,
+                        cool: 0.0,
+                    });
+                }
+            }
+            self.log(
+                1,
+                format!("{}的拓荒队建立了「{}」。", FACTION_CN[f], name),
+            );
+        }
+        // 村子自己加盖房屋：人口逼近本地房屋上限就扩一间
+        for f in 0..3 {
+            for oi in 1..self.outposts[f].len() {
+                if self.outposts[f][oi].house_t > 0.0 {
+                    continue;
+                }
+                let (pop, houses) = self.outpost_stats(f, oi);
+                let cap = 12 + houses * F_HOUSE_CAP[f.min(2)];
+                if pop < cap.saturating_sub(3) || houses >= 8 {
+                    continue;
+                }
+                if self.factions[f].wood < 20.0 {
+                    continue;
+                }
+                if self.buildings.iter().filter(|b| b.f as usize == f).count() >= MAX_BUILDINGS {
+                    continue;
+                }
+                let (ox, oy) = (self.outposts[f][oi].x, self.outposts[f][oi].y);
+                for _ in 0..20 {
+                    let a = self.rng.range(0.0, std::f32::consts::TAU);
+                    let r = self.rng.range(4.0, 11.0);
+                    let x = ox + a.cos() * r;
+                    let y = oy + a.sin() * r;
+                    if !self.pass_at(x, y) {
+                        continue;
+                    }
+                    if self.buildings.iter().any(|b| (b.x - x).hypot(b.y - y) < 2.2) {
+                        continue;
+                    }
+                    self.factions[f].wood -= 20.0;
+                    self.buildings.push(Building {
+                        x,
+                        y,
+                        f: f as u8,
+                        kind: Kind::House,
+                        hp: 110.0,
+                        build: 1.0,
+                        cool: 0.0,
+                    });
+                    self.outposts[f][oi].house_t = 45.0;
+                    break;
+                }
+            }
+        }
+    }
+
     /// 每个村民的"家附近落脚点"：按 id 固定在聚落外圈，避免几百人全挤在中心
     fn home_slot(&self, u: &Unit) -> (f32, f32) {
         let f = u.f as usize;
-        let (cx, cy) = (self.factions[f].cx, self.factions[f].cy);
+        let (cx, cy) = self
+            .nearest_outpost(f, u.x, u.y)
+            .and_then(|oi| self.outposts[f].get(oi))
+            .map(|o| (o.x, o.y))
+            .unwrap_or((self.factions[f].cx, self.factions[f].cy));
         let h1 = hash2(u.id as i32 * 13 + 7, u.id as i32 * 7 + 3);
         let h2 = hash2(u.id as i32 * 5 + 11, u.id as i32 * 3 + 17);
         let a = h1 * std::f32::consts::TAU;
@@ -1669,7 +1997,8 @@ impl World {
                             let mut dmg = (7.0 + self.rng.range(0.0, 6.0))
                                 * (1.0 + 0.3 * (u.level - 1) as f32)
                                 * F_DMG[f]
-                                * (0.9 + self.factions[f].faith * 0.002);
+                                * (0.9 + self.factions[f].faith * 0.002)
+                                * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.04);
                             if u.hero {
                                 dmg *= 1.5;
                             }
@@ -1789,8 +2118,10 @@ impl World {
                     u.act = Act::Build;
                     u.act_t += dt;
                     if let Some(idx) = self.site_index(b.2) {
-                        self.buildings[idx].build +=
-                            dt * 0.11 * (0.8 + self.factions[f].faith * 0.004);
+                        self.buildings[idx].build += dt
+                            * 0.11
+                            * (0.8 + self.factions[f].faith * 0.004)
+                            * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.1);
                         u.xp += dt * 10.0;
                         self.gain_level(u);
                         if self.buildings[idx].build >= 1.0 {
@@ -1936,9 +2267,10 @@ impl World {
         if u.job == Job::Villager {
             let ti = (u.y as usize) * W + u.x as usize;
             let t = self.terrain[ti];
-            // 议会分配的务农名额：按 id 稳定排序决定谁下田，约等于规划人数
+            // 议会分配给自己所在聚落的务农名额
+            let oi = self.nearest_outpost(f, u.x, u.y).unwrap_or(0);
             let vills = self.stats[f].farmers.max(1);
-            let quota = self.farm_quota[f];
+            let quota = self.farm_quota[f].get(oi).copied().unwrap_or(0);
             let duty = food < 10.0
                 || ((u.id as usize * 37) % 100) < (quota * 100 / vills).min(100);
             if duty {
@@ -1947,34 +2279,36 @@ impl World {
                     u.act_t += dt;
                     return;
                 }
-                // 去议会规划好的地块开垦（不自己乱找地方）
-                if !self.farm_plan[f].is_empty() {
-                    let n = self.farm_plan[f].len();
-                    let pick = (u.id as usize / 3) % n;
-                    let (px, py) = self.farm_plan[f][pick];
-                    let fx = px as f32 + 0.5;
-                    let fy = py as f32 + 0.5;
-                    let d = (u.x - fx).abs() + (u.y - fy).abs();
-                    if d > 1.3 {
-                        u.act = Act::Walk;
-                        self.move_to(u, fx, fy, dt, u.spd);
+                // 去本聚落议会规划好的地块开垦
+                if let Some(plan) = self.farm_plan[f].get(oi) {
+                    if !plan.is_empty() {
+                        let n = plan.len();
+                        let pick = (u.id as usize / 3) % n;
+                        let (px, py) = plan[pick];
+                        let fx = px as f32 + 0.5;
+                        let fy = py as f32 + 0.5;
+                        let d = (u.x - fx).abs() + (u.y - fy).abs();
+                        if d > 1.3 {
+                            u.act = Act::Walk;
+                            self.move_to(u, fx, fy, dt, u.spd);
+                            return;
+                        }
+                        let ii = py as usize * W + px as usize;
+                        if matches!(
+                            self.terrain[ii],
+                            Terrain::Grass | Terrain::Sand | Terrain::Forest
+                        ) && self.rng.f32() < 4.0 * dt
+                        {
+                            self.set_tile(ii, Terrain::Farm);
+                            self.farm_owner[ii] = u.f + 1;
+                            self.farm_plan[f][oi].remove(pick);
+                            u.xp += 4.0;
+                            self.gain_level(u);
+                        }
+                        u.act = Act::Farm;
+                        u.act_t += dt;
                         return;
                     }
-                    let ii = py as usize * W + px as usize;
-                    if matches!(
-                        self.terrain[ii],
-                        Terrain::Grass | Terrain::Sand | Terrain::Forest
-                    ) && self.rng.f32() < 4.0 * dt
-                    {
-                        self.set_tile(ii, Terrain::Farm);
-                        self.farm_owner[ii] = u.f + 1;
-                        self.farm_plan[f].remove(pick);
-                        u.xp += 4.0;
-                        self.gain_level(u);
-                    }
-                    u.act = Act::Farm;
-                    u.act_t += dt;
-                    return;
                 }
                 if let Some((fx, fy)) = self.nearest_farm_tile(u.x, u.y, f) {
                     let d = (u.x - fx).abs() + (u.y - fy).abs();
@@ -1994,7 +2328,7 @@ impl World {
                 if u.act_t > 1.2 {
                     u.act_t = 0.0;
                     self.set_tile(ti, Terrain::Grass);
-                    self.factions[f].wood += 0.8;
+                    self.factions[f].wood += 0.8 * self.terrain_bonus[f].1;
                     u.xp += 6.0;
                     self.gain_level(u);
                     self.burst(u.x, u.y, 3, [0x6b, 0x9a, 0x3a]);
@@ -2010,7 +2344,9 @@ impl World {
                         u.act_t += dt;
                         if u.act_t > 1.5 {
                             u.act_t = 0.0;
-                            self.factions[f].stone = (self.factions[f].stone + 0.7).min(STONE_MAX);
+                            self.factions[f].stone = (self.factions[f].stone
+                                + 0.7 * self.terrain_bonus[f].2)
+                                .min(STONE_MAX);
                             u.xp += 5.0;
                             self.gain_level(u);
                             self.burst(rx, ry, 3, [0x8a, 0x8a, 0x9a]);
@@ -2466,8 +2802,25 @@ impl World {
             if at_cap && pick != Kind::Wonder {
                 continue;
             }
-            let cx = self.factions[f].cx;
-            let cy = self.factions[f].cy;
+            // 选一个"最缺建筑"的聚落来盖，让新村子也能分到房子和塔
+            let mut best_oi = 0usize;
+            let mut best_n = usize::MAX;
+            for oi in 0..self.outposts[f].len() {
+                let n = self
+                    .buildings
+                    .iter()
+                    .filter(|b| b.f as usize == f && self.nearest_outpost(f, b.x, b.y) == Some(oi))
+                    .count();
+                if n < best_n {
+                    best_n = n;
+                    best_oi = oi;
+                }
+            }
+            let (cx, cy) = self
+                .outposts[f]
+                .get(best_oi)
+                .map(|o| (o.x, o.y))
+                .unwrap_or((self.factions[f].cx, self.factions[f].cy));
             // 选点：人类喜欢平整草地、兽人贴着老建筑挤、精灵往林子边散开
             let mut best_site: Option<(f32, f32, f32)> = None;
             for attempt in 0..90 {
@@ -2641,50 +2994,78 @@ impl World {
         for f in 0..3 {
             if self.fallen[f] {
                 self.farm_plan[f].clear();
-                self.farm_quota[f] = 0;
+                self.farm_quota[f].clear();
                 continue;
             }
-            let mut plan = std::mem::take(&mut self.farm_plan[f]);
-            plan.retain(|&(x, y)| {
-                let i = y as usize * W + x as usize;
-                matches!(self.terrain[i], Terrain::Grass | Terrain::Sand | Terrain::Forest)
-            });
-            let pop = self.counts[f];
-            let farms = self.stats[f].farms;
-            // 人均 0.3 块田：留出冬季和战损的余量，又不至于把整张地图种满
-            let target = ((pop as f32 * F_FARM_TARGET[f.min(2)]) as usize).clamp(8, 78);
-            let mut need = target.saturating_sub(farms + plan.len()).min(6);
-            let mut added = 0;
-            while need > 0 {
-                match self.pick_farm_plot(f, &plan) {
-                    Some(p) => {
-                        plan.push(p);
-                        need -= 1;
-                        added += 1;
-                    }
-                    None => break,
+            while self.farm_plan[f].len() < self.outposts[f].len() {
+                self.farm_plan[f].push(Vec::new());
+                self.farm_quota[f].push(0);
+            }
+            for oi in 0..self.outposts[f].len() {
+                let (ox, oy) = (self.outposts[f][oi].x, self.outposts[f][oi].y);
+                let (pop, _) = self.outpost_stats(f, oi);
+                if pop == 0 {
+                    continue;
                 }
+                let mut plan = std::mem::take(&mut self.farm_plan[f][oi]);
+                plan.retain(|&(x, y)| {
+                    let i = y as usize * W + x as usize;
+                    matches!(self.terrain[i], Terrain::Grass | Terrain::Sand | Terrain::Forest)
+                });
+                // 本聚落 20 格内的自家农田
+                let mut farms = 0usize;
+                for dy in -20..=20i32 {
+                    for dx in -20..=20i32 {
+                        let nx = ox as i32 + dx;
+                        let ny = oy as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= W as i32 || ny >= H as i32 {
+                            continue;
+                        }
+                        let i = ny as usize * W + nx as usize;
+                        if self.terrain[i] == Terrain::Farm
+                            && self.farm_owner[i] == f as u8 + 1
+                        {
+                            farms += 1;
+                        }
+                    }
+                }
+                let target = ((pop as f32 * F_FARM_TARGET[f.min(2)]) as usize).clamp(4, 26);
+                let mut need = target.saturating_sub(farms + plan.len()).min(4);
+                let mut added = 0;
+                while need > 0 {
+                    match self.pick_farm_plot(f, oi, &plan) {
+                        Some(p) => {
+                            plan.push(p);
+                            need -= 1;
+                            added += 1;
+                        }
+                        None => break,
+                    }
+                }
+                let quota = (((farms + plan.len()) as f32 / 1.7).ceil() as usize + 2)
+                    .clamp(2, ((pop as f32) * 0.55).max(2.0) as usize);
+                self.farm_quota[f][oi] = quota;
+                if added >= 2 && self.plan_log_t[f] <= 0.0 {
+                    self.plan_log_t[f] = 45.0;
+                    self.log(
+                        0,
+                        format!(
+                            "{}在「{}」规划了 {} 块新农田，安排 {} 名农夫。",
+                            FACTION_CN[f], self.outposts[f][oi].name, added, quota
+                        ),
+                    );
+                }
+                self.farm_plan[f][oi] = plan;
             }
-            let quota = (((farms + plan.len()) as f32 / 1.7).ceil() as usize + 2)
-                .clamp(3, ((pop as f32) * 0.55).max(3.0) as usize);
-            self.farm_quota[f] = quota;
-            if added >= 3 && self.plan_log_t[f] <= 0.0 {
-                self.plan_log_t[f] = 60.0;
-                self.log(
-                    0,
-                    format!(
-                        "{}议会规划了 {} 块新农田，安排 {} 名农夫。",
-                        FACTION_CN[f], added, quota
-                    ),
-                );
-            }
-            self.farm_plan[f] = plan;
         }
     }
 
-    /// 选下一块田：优先贴自家农田/已规划地块，其次离中心近
-    fn pick_farm_plot(&self, f: usize, plan: &[(u16, u16)]) -> Option<(u16, u16)> {
-        let (cx, cy) = (self.factions[f].cx, self.factions[f].cy);
+    /// 选下一块田：优先贴自家农田/已规划地块，围绕指定聚落、避开村内
+    fn pick_farm_plot(&self, f: usize, oi: usize, plan: &[(u16, u16)]) -> Option<(u16, u16)> {
+        let Some(op) = self.outposts[f].get(oi) else {
+            return None;
+        };
+        let (cx, cy) = (op.x, op.y);
         let ux = cx as i32;
         let uy = cy as i32;
         let mut best: Option<(u16, u16)> = None;
@@ -2895,46 +3276,61 @@ impl World {
             return;
         }
         for f in 0..3 {
-            let c = self.counts[f];
-            let houses = self.stats[f].houses;
-            let cap = (20 + houses * F_HOUSE_CAP[f.min(2)]).min(MAX_PER);
-            if c >= cap {
+            if self.fallen[f] || self.counts[f] >= MAX_PER {
                 continue;
             }
-            if self.factions[f].food < 20.0 {
-                continue;
-            }
-            let boost = if c < 12 { 1.15 } else { 1.0 };
-            let rate = (1.0 - c as f32 / cap as f32) * 0.55 * boost;
-            if self.rng.f32() >= rate * dt {
-                continue;
-            }
-            let mut host: Option<usize> = None;
-            for _ in 0..24 {
-                let k = self.rng.below(self.units.len());
-                if !self.units[k].dead && self.units[k].f as usize == f {
-                    host = Some(k);
+            for oi in 0..self.outposts[f].len() {
+                if self.counts[f] >= MAX_PER {
                     break;
                 }
-            }
-            let Some(h) = host else { continue };
-            let a = self.rng.range(0.0, std::f32::consts::TAU);
-            let r = self.rng.range(0.5, 1.6);
-            let x = self.units[h].x + a.cos() * r;
-            let y = self.units[h].y + a.sin() * r;
-            if self.pass_at(x, y) {
-                let r = self.rng.f32();
-                let job = if r < 0.22 {
-                    Job::Warrior
-                } else if r < 0.36 {
-                    Job::Builder
-                } else if r < 0.44 {
-                    Job::Scout
-                } else {
-                    Job::Villager
-                };
-                if self.spawn(f, x, y, job) {
-                    self.factions[f].food -= 5.0;
+                let (pop, houses) = self.outpost_stats(f, oi);
+                let cap = (12 + houses * F_HOUSE_CAP[f.min(2)]).min(MAX_PER);
+                if pop >= cap {
+                    continue;
+                }
+                if self.factions[f].food < 20.0 {
+                    continue;
+                }
+                let boost = if pop < 10 { 1.15 } else { 1.0 };
+                let rate = (1.0 - pop as f32 / cap as f32)
+                    * 0.55
+                    * boost
+                    * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.08);
+                if self.rng.f32() >= rate * dt {
+                    continue;
+                }
+                // 找本聚落里的一个宿主
+                let mut host: Option<usize> = None;
+                for (i, u) in self.units.iter().enumerate() {
+                    if u.dead || u.f as usize != f {
+                        continue;
+                    }
+                    if self.nearest_outpost(f, u.x, u.y) == Some(oi) {
+                        host = Some(i);
+                        if self.rng.f32() < 0.25 {
+                            break;
+                        }
+                    }
+                }
+                let Some(h) = host else { continue };
+                let a = self.rng.range(0.0, std::f32::consts::TAU);
+                let r = self.rng.range(0.5, 1.6);
+                let x = self.units[h].x + a.cos() * r;
+                let y = self.units[h].y + a.sin() * r;
+                if self.pass_at(x, y) {
+                    let r = self.rng.f32();
+                    let job = if r < 0.22 {
+                        Job::Warrior
+                    } else if r < 0.36 {
+                        Job::Builder
+                    } else if r < 0.44 {
+                        Job::Scout
+                    } else {
+                        Job::Villager
+                    };
+                    if self.spawn(f, x, y, job) {
+                        self.factions[f].food -= 5.0;
+                    }
                 }
             }
         }
@@ -3421,6 +3817,23 @@ impl World {
                 }
                 self.last_bless = self.age;
                 self.bless(tx, ty);
+                if self.patron == 255 {
+                    let mut best = 0usize;
+                    let mut bd = f32::MAX;
+                    for f in 0..3 {
+                        let d = (self.factions[f].cx - tx).powi(2)
+                            + (self.factions[f].cy - ty).powi(2);
+                        if d < bd {
+                            bd = d;
+                            best = f;
+                        }
+                    }
+                    self.patron = best as u8;
+                    self.log(
+                        1,
+                        format!("你降下祝福，{}成为你的主保文明。", FACTION_CN[best]),
+                    );
+                }
                 Outcome::Done
             }
             Tool::Human | Tool::Orc | Tool::Elf => {
@@ -3619,7 +4032,10 @@ mod tests {
         }
         let mut total_farms = 0;
         for f in 0..3 {
-            assert!(w.farm_quota[f] > 0, "没有规划务农人数");
+            assert!(
+                w.farm_quota[f].iter().any(|q| *q > 0),
+                "没有规划务农人数"
+            );
             let mut farms = 0;
             let mut adj = 0;
             for y in 1..H - 1 {
@@ -3654,6 +4070,41 @@ mod tests {
         }
         let pairs = w.alliance[0][1] as u8 + w.alliance[0][2] as u8 + w.alliance[1][2] as u8;
         assert!(pairs <= 1, "开局很快就三国结盟了: {pairs} 对");
+    }
+
+    #[test]
+    fn outposts_expand_and_survive_save() {
+        let mut w = World::new(7);
+        for _ in 0..(1800.0 / TICK) as usize {
+            w.tick(TICK);
+        }
+        assert!(
+            w.outposts.iter().any(|v| v.len() >= 2),
+            "第 14 年还没有任何拓荒村"
+        );
+        let p = "save_outpost.bin";
+        w.save_to(p).unwrap();
+        let back = World::load_from(p).unwrap();
+        for f in 0..3 {
+            assert_eq!(back.outposts[f].len(), w.outposts[f].len());
+            assert_eq!(back.outposts[f][0].name, w.outposts[f][0].name);
+        }
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn bless_chooses_patron_and_saves_it() {
+        let mut w = World::new(5);
+        w.power = POWER_MAX;
+        let (cx, cy) = (w.factions[0].cx, w.factions[0].cy);
+        assert_eq!(w.patron, 255);
+        assert_eq!(w.apply(Tool::Bless, cx, cy, true), Outcome::Done);
+        assert_eq!(w.patron, 0, "祝福后应选定最近的主保文明");
+        let p = "save_patron.bin";
+        w.save_to(p).unwrap();
+        let back = World::load_from(p).unwrap();
+        assert_eq!(back.patron, 0);
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
@@ -3723,6 +4174,11 @@ mod tests {
         assert_eq!(back.counts, w.counts);
         assert_eq!(back.terrain.len(), w.terrain.len());
         assert_eq!(back.log.len(), w.log.len());
+        assert_eq!(back.patron, w.patron);
+        assert_eq!(back.era, w.era);
+        for f in 0..3 {
+            assert_eq!(back.outposts[f].len(), w.outposts[f].len());
+        }
         let _ = std::fs::remove_file(&path);
     }
 
