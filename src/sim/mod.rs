@@ -1025,6 +1025,8 @@ impl World {
             let mut produce = worked as f32 * 0.085 * season.farm_rate() * farms_ok * F_FARM[f];
             // 采集兜底：总有点野食，避免直接断崖
             produce += pop * 0.0035;
+            // 信仰影响收成：被神祝福的文明更会种地，被天雷吓怕的文明会怠工
+            produce *= 0.85 + self.factions[f].faith * 0.003;
             if self.plague > 0.0 {
                 produce *= 0.6;
             }
@@ -1151,7 +1153,7 @@ impl World {
                 1 => self.counts.iter().any(|c| *c >= 100),
                 2 => self.factions.iter().filter(|f| f.faith >= 45.0).count() >= 2,
                 3 => self.wonder_owner != 255,
-                4 => true,
+                4 => self.counts.iter().sum::<usize>() >= 300,
                 _ => true,
             };
             self.goals[i].done = true;
@@ -1666,7 +1668,8 @@ impl World {
                             u.hit_t = 3.5;
                             let mut dmg = (7.0 + self.rng.range(0.0, 6.0))
                                 * (1.0 + 0.3 * (u.level - 1) as f32)
-                                * F_DMG[f];
+                                * F_DMG[f]
+                                * (0.9 + self.factions[f].faith * 0.002);
                             if u.hero {
                                 dmg *= 1.5;
                             }
@@ -1786,7 +1789,8 @@ impl World {
                     u.act = Act::Build;
                     u.act_t += dt;
                     if let Some(idx) = self.site_index(b.2) {
-                        self.buildings[idx].build += dt * 0.11;
+                        self.buildings[idx].build +=
+                            dt * 0.11 * (0.8 + self.factions[f].faith * 0.004);
                         u.xp += dt * 10.0;
                         self.gain_level(u);
                         if self.buildings[idx].build >= 1.0 {
@@ -2726,8 +2730,20 @@ impl World {
                     }
                 }
                 let dc = ((nx as f32 - cx).powi(2) + (ny as f32 - cy).powi(2)).sqrt();
+                // 农田在村外：村里留给房子和路，别把田开到广场上
+                if dc < 7.0 {
+                    continue;
+                }
+                let near_buildings = self
+                    .buildings
+                    .iter()
+                    .filter(|b| (b.x - nx as f32).hypot(b.y - ny as f32) < 4.0)
+                    .count();
                 let h = hash2(nx * 7 + 13, ny * 11 + 5);
-                let score = adj * 2.6 + planned * 2.2 - dc * 0.16 + h * 0.9;
+                let score = adj * 2.6 + planned * 2.2
+                    - (dc - 14.0).abs() * 0.18
+                    - near_buildings as f32 * 1.2
+                    + h * 0.9;
                 if score > bs {
                     bs = score;
                     best = Some((nx as u16, ny as u16));
@@ -3414,11 +3430,19 @@ impl World {
                 if !self.pass_at(tx, ty) {
                     return Outcome::Ignored;
                 }
+                let f = tool.faction().unwrap();
+                // 神也不能无视住房凭空塞人：人口满了就先盖房子
+                let cap = (20 + self.stats[f].houses * F_HOUSE_CAP[f.min(2)]).min(MAX_PER);
+                if self.counts[f] >= cap {
+                    return Outcome::Ignored;
+                }
                 if !self.spend(12.0) {
                     return Outcome::NoPower;
                 }
-                let f = tool.faction().unwrap();
-                self.spawn(f, tx, ty, Job::Villager);
+                if !self.spawn(f, tx, ty, Job::Villager) {
+                    self.power = (self.power + 12.0).min(POWER_MAX);
+                    return Outcome::Ignored;
+                }
                 self.burst(tx, ty, 6, FACTION_BODY[f]);
                 Outcome::Done
             }

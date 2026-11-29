@@ -78,7 +78,7 @@ impl World {
             Goal { year: 10, text: "任何一个文明人口达到 100".into(), done: false },
             Goal { year: 15, text: "至少两族的信仰高于 45".into(), done: false },
             Goal { year: 20, text: "建成一座奇观".into(), done: false },
-            Goal { year: 25, text: "让世界活到第 25 年".into(), done: false },
+            Goal { year: 25, text: "世界人口达到 300".into(), done: false },
         ];
         self.seed_factions();
         self.recount();

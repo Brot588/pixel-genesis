@@ -568,6 +568,7 @@ async fn game(
     let mut selected: Option<u32> = None;
     let mut holding = false;
     let mut pan_drag = false;
+    let mut log_scroll: usize = 0;
     let mut frames = 0u32;
     let mut overlay: Option<String> = None;
     let mut detail: Option<usize> = std::env::args()
@@ -644,7 +645,18 @@ async fn game(
 
         /* ---------------- 摄像机 ---------------- */
         let wheel = mouse_wheel().1;
-        if wheel != 0.0 && !panning {
+        let over_panel = show_panel
+            && mx >= sw - PANEL_W
+            && my >= TOP_H + STRIP_H
+            && my < sh - BOT_H;
+        if wheel != 0.0 && over_panel {
+            // 侧栏滚轮翻更早的编年史，不再触发缩放
+            if wheel > 0.0 {
+                log_scroll = (log_scroll + 1).min(world.log.len().saturating_sub(1));
+            } else {
+                log_scroll = log_scroll.saturating_sub(1);
+            }
+        } else if wheel != 0.0 && !panning {
             let idx = ZOOMS.iter().position(|z| (*z - cam.z).abs() < 0.001).unwrap_or(2);
             let next = if wheel > 0.0 {
                 (idx + 1).min(ZOOMS.len() - 1)
@@ -823,8 +835,13 @@ async fn game(
                 }
             } else {
                 tut_done = true;
-                if world.apply(tool, tx, ty, true) == Outcome::NoPower {
+                let r = world.apply(tool, tx, ty, true);
+                if r == Outcome::NoPower {
                     toast.set("神力不足");
+                } else if r == Outcome::Ignored
+                    && matches!(tool, Tool::Human | Tool::Orc | Tool::Elf)
+                {
+                    toast.set("该族人口已满，先盖房子");
                 } else if tool == Tool::Bolt {
                     sfx.boom();
                 }
@@ -916,6 +933,12 @@ async fn game(
                 if px < ox || px > ox + dw || py < oy || py > oy + dh {
                     continue;
                 }
+                let tw = ui.width(&c.name, 22.0);
+                if tw > dw - 16.0 {
+                    continue;
+                }
+                // 贴着地图边缘时把名字往里收，避免被面板/边框切掉半个字
+                let px = px.clamp(ox + 8.0 + tw * 0.5, ox + dw - 8.0 - tw * 0.5);
                 ui.centered(&c.name, px, py, 22.0, Color::new(0.96, 0.92, 0.76, name_alpha));
             }
         }
@@ -1239,7 +1262,7 @@ async fn game(
             let text_w = PANEL_W - 26.0;
             let line_h = 13.0;
             let mut ly = list_top;
-            for e in world.log.iter().rev() {
+            for e in world.log.iter().rev().skip(log_scroll) {
                 let c = match e.tone {
                     1 => GOOD,
                     2 => BAD,
@@ -1256,6 +1279,17 @@ async fn game(
                 }
                 ly += h;
             }
+            if log_scroll > 0 {
+                ui.draw(
+                    &format!("更早 {log_scroll} 条 · 滚轮下翻"),
+                    px + 12.0,
+                    list_bottom + 1.0,
+                    8.0,
+                    DIM,
+                );
+            } else if world.log.len() > 8 {
+                ui.draw("滚轮翻看更早", px + 12.0, list_bottom + 1.0, 8.0, DIM);
+            }
 
             /* 人口曲线 */
             let gy = py + ph - graph_h - 16.0;
@@ -1265,6 +1299,28 @@ async fn game(
             let gtop = gy + 24.0;
             let gh = 44.0;
             if world.history.len() > 2 {
+                let peak = world
+                    .history
+                    .iter()
+                    .flat_map(|h| h.iter().copied())
+                    .max()
+                    .unwrap_or(0) as f32;
+                // 曲线跟着实际人口缩放，人口上限降到 120 后旧版 220 的固定轴会把线压扁
+                let gmax = ((peak.max(80.0) / 20.0).ceil() * 20.0).max(120.0);
+                ui.right(
+                    &format!("{}", gmax as i32),
+                    px + PANEL_W - 12.0,
+                    gy + 6.0,
+                    8.0,
+                    DIM,
+                );
+                draw_rectangle(
+                    px + 12.0,
+                    gtop + gh * 0.5,
+                    gw,
+                    1.0,
+                    Color::new(0.12, 0.12, 0.16, 1.0),
+                );
                 let n = world.history.len();
                 for f in 0..3 {
                     let c = sim::FACTION_BODY[f];
@@ -1273,7 +1329,7 @@ async fn game(
                     for (i, h) in world.history.iter().enumerate() {
                         let v = h[f] as f32;
                         let x = px + 12.0 + (i as f32 / (n - 1) as f32) * gw;
-                        let y = gtop + gh - (v / 220.0).clamp(0.0, 1.0) * gh;
+                        let y = gtop + gh - (v / gmax).clamp(0.0, 1.0) * gh;
                         if let Some((px0, py0)) = prev {
                             let steps = ((x - px0).abs().max(1.0)) as i32;
                             for s in 0..steps {
