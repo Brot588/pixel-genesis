@@ -416,6 +416,11 @@ fn dump(args: &[String]) {
         world.war_exhaust
     );
     {
+        let deer = world.animals.iter().filter(|a| a.kind == sim::AnimalKind::Deer).count();
+        let wolves = world.animals.iter().filter(|a| a.kind == sim::AnimalKind::Wolf).count();
+        println!("wild deer={deer} wolves={wolves} doctrine={:?}", world.doctrine);
+    }
+    {
         let dist: Vec<Option<f32>> = (0..3)
             .map(|f| {
                 world.war_target[f].map(|t| {
@@ -1416,7 +1421,13 @@ async fn game(
                 Some(u) => format!("{} Lv{}", world.hero_title(u), u.level),
                 None => "无首领".to_string(),
             };
-            ui.draw(&format!("首领  {}", lname), dx + 12.0, dy + 30.0, 10.0, DIM);
+            let doc = match world.doctrine[f] {
+                1 => "农耕",
+                2 => "军事",
+                3 => "信仰",
+                _ => "未定",
+            };
+            ui.draw(&format!("首领 {}  ·  {}", lname, doc), dx + 12.0, dy + 30.0, 10.0, DIM);
             let st = &world.stats[f];
             ui.draw(
                 &format!(

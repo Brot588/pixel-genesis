@@ -71,6 +71,7 @@ impl World {
             f32b(&mut b, a.dir);
             f32b(&mut b, a.dir_t);
             f32b(&mut b, a.flash);
+            f32b(&mut b, a.hunger);
         }
         for fc in &self.factions {
             f32b(&mut b, fc.wood);
@@ -141,6 +142,7 @@ impl World {
         b.extend_from_slice(&self.wonder_owner.to_le_bytes());
         b.push(self.patron);
         b.extend_from_slice(&self.era);
+        b.extend_from_slice(&self.doctrine);
         for f in 0..3 {
             f32b(&mut b, self.war_exhaust[f]);
             for g in 0..3 {
@@ -344,7 +346,8 @@ impl World {
             let dir = f32b!();
             let dir_t = f32b!();
             let flash = f32b!();
-            w.animals.push(Animal { x, y, kind, hp, dir, dir_t, flash });
+            let hunger = f32b!();
+            w.animals.push(Animal { x, y, kind, hp, dir, dir_t, flash, hunger });
         }
         for f in 0..3 {
             w.factions[f].wood = f32b!();
@@ -444,6 +447,9 @@ impl World {
         w.patron = u8b!();
         for f in 0..3 {
             w.era[f] = u8b!();
+        }
+        for f in 0..3 {
+            w.doctrine[f] = u8b!();
         }
         for f in 0..3 {
             w.war_exhaust[f] = f32b!();

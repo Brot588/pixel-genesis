@@ -408,6 +408,7 @@ pub struct Animal {
     pub dir: f32,
     pub dir_t: f32,
     pub flash: f32,
+    pub hunger: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -534,6 +535,8 @@ pub struct World {
     pub patron: u8,
     /// 时代：1 氏族 / 2 城邦 / 3 王国
     pub era: [u8; 3],
+    /// 传统：0 未选 / 1 农耕 / 2 军事 / 3 信仰
+    pub doctrine: [u8; 3],
     /// 地形加成：粮食/木材/石料（1.0 = 无加成）
     pub terrain_bonus: [(f32, f32, f32); 3],
     /// 议会规划出的待开垦农田（地块坐标），农夫按计划去开垦，而不是各自乱找
@@ -635,6 +638,7 @@ impl World {
             wonder_owner: 255,
             patron: 255,
             era: [1; 3],
+            doctrine: [0; 3],
             terrain_bonus: [(1.0, 1.0, 1.0); 3],
             farm_plan: [Vec::new(), Vec::new(), Vec::new()],
             farm_quota: [Vec::new(), Vec::new(), Vec::new()],
@@ -1077,6 +1081,9 @@ impl World {
             produce *= 0.85 + self.factions[f].faith * 0.003;
             produce *= 1.0 + (self.era[f].saturating_sub(1) as f32) * 0.06;
             produce *= self.terrain_bonus[f].0;
+            if self.doctrine[f] == 1 {
+                produce *= 1.10;
+            }
             if self.plague > 0.0 {
                 produce *= 0.6;
             }
@@ -1229,6 +1236,19 @@ impl World {
                     _ => "氏族",
                 };
                 self.log(1, format!("{}进入{}时代。", FACTION_CN[f], name));
+                if e >= 2 && self.doctrine[f] == 0 {
+                    self.doctrine[f] = match f {
+                        0 => 1, // 人类：农耕
+                        1 => 2, // 兽人：军事
+                        _ => 3, // 精灵：信仰
+                    };
+                    let d = match self.doctrine[f] {
+                        1 => "农耕传统",
+                        2 => "军事传统",
+                        _ => "信仰传统",
+                    };
+                    self.log(1, format!("{}选择了{}。", FACTION_CN[f], d));
+                }
             }
         }
     }
@@ -1794,6 +1814,48 @@ impl World {
                 }
                 let (pop, houses) = self.outpost_stats(f, oi);
                 let cap = 12 + houses * F_HOUSE_CAP[f.min(2)];
+                // 新村人口上来后会自建一座箭塔，不再完全任人拆
+                let towers = self
+                    .buildings
+                    .iter()
+                    .filter(|b| {
+                        b.f as usize == f
+                            && b.kind == Kind::Tower
+                            && b.build >= 1.0
+                            && self.nearest_outpost(f, b.x, b.y) == Some(oi)
+                    })
+                    .count();
+                if pop >= 25
+                    && towers == 0
+                    && self.factions[f].stone >= 35.0
+                    && self.factions[f].wood >= 10.0
+                    && self.buildings.iter().filter(|b| b.f as usize == f).count() < MAX_BUILDINGS
+                {
+                    let (ox, oy) = (self.outposts[f][oi].x, self.outposts[f][oi].y);
+                    for _ in 0..24 {
+                        let a = self.rng.range(0.0, std::f32::consts::TAU);
+                        let r = self.rng.range(5.0, 12.0);
+                        let x = ox + a.cos() * r;
+                        let y = oy + a.sin() * r;
+                        if !self.pass_at(x, y)
+                            || self.buildings.iter().any(|b| (b.x - x).hypot(b.y - y) < 2.2)
+                        {
+                            continue;
+                        }
+                        self.factions[f].stone -= 35.0;
+                        self.factions[f].wood -= 10.0;
+                        self.buildings.push(Building {
+                            x,
+                            y,
+                            f: f as u8,
+                            kind: Kind::Tower,
+                            hp: 110.0,
+                            build: 1.0,
+                            cool: 0.0,
+                        });
+                        break;
+                    }
+                }
                 if pop < cap.saturating_sub(3) || houses >= 8 {
                     continue;
                 }
@@ -1998,7 +2060,8 @@ impl World {
                                 * (1.0 + 0.3 * (u.level - 1) as f32)
                                 * F_DMG[f]
                                 * (0.9 + self.factions[f].faith * 0.002)
-                                * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.04);
+                                * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.04)
+                                * if self.doctrine[f] == 2 { 1.08 } else { 1.0 };
                             if u.hero {
                                 dmg *= 1.5;
                             }
@@ -2700,7 +2763,10 @@ impl World {
         // 信仰产出：神龛 + 季节
         for f in 0..3 {
             let shrines = self.count_of(f, Kind::Shrine) as f32;
-            let gain = 0.15 * shrines * (if season == Season::Winter { 0.6 } else { 1.0 });
+            let mut gain = 0.15 * shrines * (if season == Season::Winter { 0.6 } else { 1.0 });
+            if self.doctrine[f] == 3 {
+                gain *= 1.3;
+            }
             self.factions[f].faith = (self.factions[f].faith + gain * dt).min(100.0);
         }
 
@@ -3295,7 +3361,8 @@ impl World {
                 let rate = (1.0 - pop as f32 / cap as f32)
                     * 0.55
                     * boost
-                    * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.08);
+                    * (1.0 + (self.era[f].saturating_sub(1) as f32) * 0.08)
+                    * if self.doctrine[f] == 1 { 1.05 } else { 1.0 };
                 if self.rng.f32() >= rate * dt {
                     continue;
                 }
@@ -3339,14 +3406,57 @@ impl World {
     /* ---------------- 动物 ---------------- */
 
     fn update_animals(&mut self, dt: f32) {
-        if self.animals.len() < MAX_ANIMALS && self.rng.f32() < 0.35 * dt {
+        // 鹿群自己繁殖：狼有猎物，村子就不会被无限刷狼
+        let deer_n = self.animals.iter().filter(|a| a.kind == AnimalKind::Deer && a.hp > 0.0).count();
+        if deer_n < 20 && self.rng.f32() < 0.05 * dt {
+            if let Some(d) = self.animals.iter().find(|a| a.kind == AnimalKind::Deer && a.hp > 0.0) {
+                let x = d.x + self.rng.range(-3.0, 3.0);
+                let y = d.y + self.rng.range(-3.0, 3.0);
+                if self.pass_at(x, y) {
+                    self.animals.push(Animal {
+                        x,
+                        y,
+                        kind: AnimalKind::Deer,
+                        hp: 30.0,
+                        dir: 0.0,
+                        dir_t: 0.0,
+                        flash: 0.0,
+                        hunger: 0.0,
+                    });
+                }
+            }
+        }
+        let wolf_n = self.animals.iter().filter(|a| a.kind == AnimalKind::Wolf && a.hp > 0.0).count();
+        // 鹿多的时候狼群也会繁殖，否则狼很快被战士清光、生态只剩鹿
+        if wolf_n < 5 && deer_n > 25 && self.rng.f32() < 0.012 * dt {
+            if let Some(d) = self.animals.iter().find(|a| a.kind == AnimalKind::Deer && a.hp > 0.0) {
+                let x = d.x + self.rng.range(-4.0, 4.0);
+                let y = d.y + self.rng.range(-4.0, 4.0);
+                if self.pass_at(x, y) {
+                    self.animals.push(Animal {
+                        x,
+                        y,
+                        kind: AnimalKind::Wolf,
+                        hp: 30.0,
+                        dir: 0.0,
+                        dir_t: 0.0,
+                        flash: 0.0,
+                        hunger: self.rng.range(10.0, 30.0),
+                    });
+                }
+            }
+        }
+        if self.animals.len() < MAX_ANIMALS
+            && (deer_n < 40 || wolf_n < 4)
+            && self.rng.f32() < 0.35 * dt
+        {
             let x = self.rng.range(2.0, W as f32 - 2.0);
             let y = self.rng.range(2.0, H as f32 - 2.0);
             if self.pass_at(x, y) {
                 self.animals.push(Animal {
                     x,
                     y,
-                    kind: if self.rng.f32() < 0.25 {
+                    kind: if deer_n >= 40 || self.rng.f32() < 0.12 {
                         AnimalKind::Wolf
                     } else {
                         AnimalKind::Deer
@@ -3355,6 +3465,7 @@ impl World {
                     dir: self.rng.range(0.0, std::f32::consts::TAU),
                     dir_t: 0.0,
                     flash: 0.0,
+                    hunger: self.rng.range(0.0, 30.0),
                 });
             }
         }
@@ -3382,11 +3493,37 @@ impl World {
                     near = Some((u.x, u.y));
                 }
             }
-            if let Some((ux, uy)) = near {
-                let dx = ux - a.x;
-                let dy = uy - a.y;
-                let d = (dx * dx + dy * dy).sqrt().max(0.001);
-                if a.kind == AnimalKind::Wolf {
+            a.hunger += if a.kind == AnimalKind::Wolf { dt * 0.5 } else { 0.0 };
+            if a.kind == AnimalKind::Wolf {
+                // 饿了先猎鹿，鹿没了才冒险进村
+                let mut deer: Option<usize> = None;
+                if a.hunger > 4.0 {
+                    let mut bd = 20.0f32;
+                    for (di, d) in self.animals.iter().enumerate() {
+                        if di == i || d.kind != AnimalKind::Deer || d.hp <= 0.0 {
+                            continue;
+                        }
+                        let dd = (d.x - a.x).powi(2) + (d.y - a.y).powi(2);
+                        if dd < bd {
+                            bd = dd;
+                            deer = Some(di);
+                        }
+                    }
+                }
+                if let Some(di) = deer {
+                    let (dx, dy) = (self.animals[di].x - a.x, self.animals[di].y - a.y);
+                    a.dir = dy.atan2(dx);
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d < 1.2 && a.flash <= 0.0 {
+                        self.animals[di].hp -= 8.0;
+                        a.flash = 1.1;
+                        a.hunger = (a.hunger - 30.0).max(0.0);
+                        self.burst(self.animals[di].x, self.animals[di].y, 3, [0x9a, 0x3a, 0x2a]);
+                    }
+                } else if let Some((ux, uy)) = near {
+                    let dx = ux - a.x;
+                    let dy = uy - a.y;
+                    let d = (dx * dx + dy * dy).sqrt().max(0.001);
                     a.dir = dy.atan2(dx);
                     // 咬击要有冷却，否则会每帧都判定：单位白闪不停、血条瞬间清空
                     if d < 1.15 && a.flash <= 0.0 {
@@ -3410,11 +3547,33 @@ impl World {
                             u.morale = (u.morale - 5.0).max(0.0);
                             let (ux, uy) = (u.x, u.y);
                             a.flash = 1.1;
+                            a.hunger = (a.hunger - 10.0).max(0.0);
                             self.burst(ux, uy, 3, [0xb0, 0x3a, 0x2a]);
                         }
                     }
-                } else {
-                    a.dir = (-dy).atan2(-dx);
+                }
+                // 太久没吃东西会饿死，狼群不会无限增长
+                if a.hunger > 80.0 {
+                    a.hp -= 1.2 * dt;
+                }
+            } else {
+                // 鹿躲最近的狼
+                let mut wolf: Option<(f32, f32)> = None;
+                let mut wd = 12.0f32;
+                for d in self.animals.iter() {
+                    if d.kind != AnimalKind::Wolf {
+                        continue;
+                    }
+                    let dd = (d.x - a.x).powi(2) + (d.y - a.y).powi(2);
+                    if dd < wd {
+                        wd = dd;
+                        wolf = Some((d.x, d.y));
+                    }
+                }
+                if let Some((wx, wy)) = wolf {
+                    a.dir = (a.y - wy).atan2(a.x - wx);
+                } else if let Some((ux, uy)) = near {
+                    a.dir = (a.y - uy).atan2(a.x - ux);
                 }
             }
 
@@ -3609,6 +3768,7 @@ impl World {
                             dir: 0.0,
                             dir_t: 0.0,
                             flash: 0.0,
+                            hunger: 0.0,
                         });
                     }
                 }
@@ -3992,6 +4152,7 @@ mod tests {
             dir: 0.0,
             dir_t: 10.0,
             flash: 0.0,
+            hunger: 0.0,
         });
         let hp0 = w.units[0].hp;
         for _ in 0..45 {
@@ -4108,6 +4269,50 @@ mod tests {
     }
 
     #[test]
+    fn wolves_prefer_deer_over_people() {
+        let mut w = World::new(5);
+        w.units.clear();
+        w.animals.clear();
+        let (cx, cy) = (w.factions[0].cx, w.factions[0].cy);
+        w.animals.push(Animal {
+            x: cx + 5.0,
+            y: cy,
+            kind: AnimalKind::Deer,
+            hp: 30.0,
+            dir: 0.0,
+            dir_t: 10.0,
+            flash: 0.0,
+            hunger: 0.0,
+        });
+        w.animals.push(Animal {
+            x: cx + 6.0,
+            y: cy,
+            kind: AnimalKind::Wolf,
+            hp: 30.0,
+            dir: 0.0,
+            dir_t: 10.0,
+            flash: 0.0,
+            hunger: 30.0,
+        });
+        for _ in 0..180 {
+            w.tick(TICK);
+        }
+        let deer_alive = w.animals.iter().filter(|a| a.kind == AnimalKind::Deer).count();
+        let deer_hurt = w.animals.iter().any(|a| a.kind == AnimalKind::Deer && a.hp < 30.0);
+        assert!(deer_hurt || deer_alive == 0, "饿狼没有去猎鹿");
+    }
+
+    #[test]
+    fn eras_and_doctrines_advance() {
+        let mut w = World::new(7);
+        for _ in 0..(900.0 / TICK) as usize {
+            w.tick(TICK);
+        }
+        assert!(w.era.iter().any(|e| *e >= 2), "第 10 年还没有城邦");
+        assert!(w.doctrine.iter().any(|d| *d > 0), "进入城邦后没有选择传统");
+    }
+
+    #[test]
     fn corrupt_save_is_rejected() {
         let p = "save_corrupt.bin";
         std::fs::write(p, b"PGX3not-enough-data").unwrap();
@@ -4176,6 +4381,7 @@ mod tests {
         assert_eq!(back.log.len(), w.log.len());
         assert_eq!(back.patron, w.patron);
         assert_eq!(back.era, w.era);
+        assert_eq!(back.doctrine, w.doctrine);
         for f in 0..3 {
             assert_eq!(back.outposts[f].len(), w.outposts[f].len());
         }

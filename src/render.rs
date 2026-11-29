@@ -502,6 +502,18 @@ impl Frame {
         let flip = u.dir.cos() < 0.0;
         let flash = u.flash > 0.0;
 
+        // 脚下投影：单位不再像贴纸浮在地面上
+        let z = cam.z;
+        let sw = (9.0 * z).round().max(1.0) as i32;
+        let sh = (2.0 * z).round().max(1.0) as i32;
+        self.fill_rect(
+            (sx + 2.0 * z).round() as i32,
+            (sy + 14.0 * z).round() as i32,
+            sw,
+            sh,
+            [0x14, 0x16, 0x12],
+        );
+
         // 四帧行走：中-左-中-右，配合 1px 上下起伏
         let (phase, bob) = match u.act {
             Act::Walk | Act::Flee => {
