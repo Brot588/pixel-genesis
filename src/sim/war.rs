@@ -24,7 +24,7 @@ impl World {
         let mut best = None;
         let mut bd = radius;
         for g in 0..3 {
-            if g == f || self.army_size[g] < 3 {
+            if g == f || self.army_size[g] < 3 || self.alliance[f][g] {
                 continue;
             }
             let (ax, ay) = self.army_pos[g];
@@ -35,6 +35,148 @@ impl World {
             }
         }
         best
+    }
+
+    /// 从某个坐标看最近的敌方军团（用于野战迎击，而不是只看首都周边）
+    pub(crate) fn enemy_army_from(&self, f: usize, x: f32, y: f32, radius: f32) -> Option<(f32, f32)> {
+        let mut best = None;
+        let mut bd = radius;
+        for g in 0..3 {
+            if g == f || self.army_size[g] < 3 || self.alliance[f][g] {
+                continue;
+            }
+            let (ax, ay) = self.army_pos[g];
+            let d = ((ax - x).powi(2) + (ay - y).powi(2)).sqrt();
+            if d < bd {
+                bd = d;
+                best = Some((ax, ay));
+            }
+        }
+        best
+    }
+
+    /// 军团流场：从目标反推 BFS，每个格子记录到目标的步数。
+    /// 局部转向会在水湾、山坳里来回打转；流场能保证军队绕过去。
+    pub(crate) fn update_flows(&mut self, dt: f32) {
+        for f in 0..3 {
+            self.flow_t[f] = (self.flow_t[f] - dt).max(0.0);
+            let Some((tx, ty)) = self.war_target[f] else {
+                continue;
+            };
+            let tx = (tx as usize).min(W - 1);
+            let ty = (ty as usize).min(H - 1);
+            let dst = (tx as u16, ty as u16);
+            if self.flow_t[f] > 0.0 && self.flow_dst[f] == Some(dst) {
+                continue;
+            }
+            // 目标点若在建筑/不可走地块上，找最近的可走格
+            let mut start = ty * W + tx;
+            if !self.terrain[start].passable() {
+                let mut found = None;
+                'search: for r in 1..6i32 {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            let nx = tx as i32 + dx;
+                            let ny = ty as i32 + dy;
+                            if nx < 0 || ny < 0 || nx >= W as i32 || ny >= H as i32 {
+                                continue;
+                            }
+                            let j = ny as usize * W + nx as usize;
+                            if self.terrain[j].passable() {
+                                found = Some(j);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                match found {
+                    Some(j) => start = j,
+                    None => continue,
+                }
+            }
+            let mut dist = vec![u16::MAX; W * H];
+            let mut q = std::collections::VecDeque::with_capacity(4096);
+            dist[start] = 0;
+            q.push_back(start);
+            while let Some(i) = q.pop_front() {
+                let d = dist[i];
+                if d >= 3500 {
+                    continue;
+                }
+                let x = i % W;
+                let y = i / W;
+                for (dx, dy) in [
+                    (1i32, 0i32),
+                    (-1, 0),
+                    (0, 1),
+                    (0, -1),
+                    (1, 1),
+                    (1, -1),
+                    (-1, 1),
+                    (-1, -1),
+                ] {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= W as i32 || ny >= H as i32 {
+                        continue;
+                    }
+                    let j = ny as usize * W + nx as usize;
+                    if dist[j] != u16::MAX || !self.terrain[j].passable() {
+                        continue;
+                    }
+                    if dx != 0 && dy != 0 {
+                        if !self.terrain[y * W + nx as usize].passable()
+                            || !self.terrain[ny as usize * W + x].passable()
+                        {
+                            continue;
+                        }
+                    }
+                    dist[j] = d + 1;
+                    q.push_back(j);
+                }
+            }
+            self.flow[f] = dist;
+            self.flow_dst[f] = Some(dst);
+            self.flow_t[f] = 0.8;
+        }
+    }
+
+    /// 沿着流场往目标走一格；不可达时返回 None
+    pub(crate) fn flow_step(&self, x: f32, y: f32, f: usize) -> Option<(f32, f32)> {
+        if x < 0.0 || y < 0.0 || x >= W as f32 || y >= H as f32 {
+            return None;
+        }
+        let i = (y as usize) * W + (x as usize);
+        let d = self.flow[f][i];
+        if d == u16::MAX {
+            return None;
+        }
+        let ux = x as i32;
+        let uy = y as i32;
+        let mut best = d;
+        let mut out = None;
+        for (dx, dy) in [
+            (1i32, 0i32),
+            (-1, 0),
+            (0, 1),
+            (0, -1),
+            (1, 1),
+            (1, -1),
+            (-1, 1),
+            (-1, -1),
+        ] {
+            let nx = ux + dx;
+            let ny = uy + dy;
+            if nx < 0 || ny < 0 || nx >= W as i32 || ny >= H as i32 {
+                continue;
+            }
+            let j = ny as usize * W + nx as usize;
+            if self.flow[f][j] < best {
+                best = self.flow[f][j];
+                out = Some((nx as f32 + 0.5, ny as f32 + 0.5));
+            }
+        }
+        out
     }
 
     /// 军团用的粗路径：BFS 找一条绕开水和山的路线，再抽稀成路点
@@ -206,18 +348,26 @@ impl World {
             }
 
             // —— 外交 ——
-            for g in 0..3 {
-                if g == f || self.alliance[f][g] {
-                    continue;
-                }
-                if self.factions[f].rel[g] > 12.0
-                    && self.factions[g].rel[f] > 12.0
-                    && self.war_target[f].is_none()
-                    && self.war_target[g].is_none()
-                {
-                    self.alliance[f][g] = true;
-                    self.alliance[g][f] = true;
-                    self.log(1, format!("{}与{}结为同盟。", FACTION_CN[f], FACTION_CN[g]));
+            // 结盟很贵：要多年和平、双方好感 > 40，而且每族最多一个盟友。
+            // 原来的 12 点门槛会让三族在第 2 年就互相结盟，世界直接失去冲突。
+            if self.age > 2.0 * YEAR {
+                for g in 0..3 {
+                    if g == f || self.alliance[f][g] {
+                        continue;
+                    }
+                    let f_allies = self.alliance[f].iter().filter(|a| **a).count();
+                    let g_allies = self.alliance[g].iter().filter(|a| **a).count();
+                    if f_allies == 0
+                        && g_allies == 0
+                        && self.factions[f].rel[g] > 40.0
+                        && self.factions[g].rel[f] > 40.0
+                        && self.war_target[f].is_none()
+                        && self.war_target[g].is_none()
+                    {
+                        self.alliance[f][g] = true;
+                        self.alliance[g][f] = true;
+                        self.log(1, format!("{}与{}结为同盟。", FACTION_CN[f], FACTION_CN[g]));
+                    }
                 }
             }
             if self.war_target[f].is_none() {

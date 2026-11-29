@@ -20,6 +20,10 @@ impl World {
         self.fights = 0;
         self.deaths = 0;
         self.known = vec![Vec::new(); 3];
+        self.farm_plan = [Vec::new(), Vec::new(), Vec::new()];
+        self.farm_quota = [0; 3];
+        self.plan_t = 2.0;
+        self.plan_log_t = [0.0; 3];
         self.war_target = [None; 3];
         self.army_size = [0; 3];
         self.council_t = [12.0, 18.0, 24.0];
@@ -27,6 +31,8 @@ impl World {
         self.war_t = [0.0; 3];
         self.army_path = [Vec::new(), Vec::new(), Vec::new()];
         self.army_wp = [0; 3];
+        self.flow_dst = [None; 3];
+        self.flow_t = [0.0; 3];
         self.ambition = [
             self.rng.range(0.25, 0.95),
             self.rng.range(0.25, 0.95),
@@ -39,7 +45,7 @@ impl World {
         self.hero_count = [0; 3];
         self.factions = [Faction {
             wood: 30.0,
-            food: 60.0,
+            food: 120.0,
             stone: 10.0,
             faith: 55.0,
             rel: [0.0; 3],
@@ -69,7 +75,7 @@ impl World {
         self.name_continents();
         self.goals = vec![
             Goal { year: 5, text: "三族都还活着".into(), done: false },
-            Goal { year: 10, text: "任何一个文明人口达到 120".into(), done: false },
+            Goal { year: 10, text: "任何一个文明人口达到 100".into(), done: false },
             Goal { year: 15, text: "至少两族的信仰高于 45".into(), done: false },
             Goal { year: 20, text: "建成一座奇观".into(), done: false },
             Goal { year: 25, text: "让世界活到第 25 年".into(), done: false },
@@ -413,12 +419,9 @@ impl World {
         for (f, spot) in spots.iter().enumerate() {
             self.factions[f].cx = spot.0;
             self.factions[f].cy = spot.1;
-            for _ in 0..6 {
-                let a = self.rng.range(0.0, std::f32::consts::TAU);
-                let r = self.rng.range(1.0, 4.0);
-                let x = spot.0 + a.cos() * r;
-                let y = spot.1 + a.sin() * r;
-                if self.pass_at(x, y) {
+            // 开局人少，而且散在聚落周围一圈，不是挤在一个点上
+            for _ in 0..4 {
+                if let Some((x, y)) = self.free_spot(spot.0, spot.1, 2.4, 8.5) {
                     self.spawn(f, x, y, Job::Villager);
                 }
             }
@@ -432,13 +435,10 @@ impl World {
                     self.units[i].hero_name = (f * 16 + nm) as u16;
                 }
             }
-            // 两名斥候
-            for _ in 0..2 {
-                let a = self.rng.range(0.0, std::f32::consts::TAU);
-                let x = spot.0 + a.cos() * 2.2;
-                let y = spot.1 + a.sin() * 2.2;
-                if self.pass_at(x, y) {
-                    self.spawn(f, x, y, Job::Scout);
+            // 一名斥候 + 一名战士
+            for job in [Job::Scout, Job::Warrior] {
+                if let Some((x, y)) = self.free_spot(spot.0, spot.1, 2.2, 6.0) {
+                    self.spawn(f, x, y, job);
                 }
             }
 

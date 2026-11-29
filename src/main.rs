@@ -442,6 +442,17 @@ fn dump(args: &[String]) {
         println!(
             "invalid wet_units={wet_units} out_units={out_units} wet_buildings={wet_buildings}"
         );
+        let fighting = world.units.iter().filter(|u| !u.dead && u.act == sim::Act::Fight).count();
+        let mut min_foe = f32::MAX;
+        for a in world.units.iter().filter(|u| !u.dead) {
+            for b in world.units.iter().filter(|u| !u.dead) {
+                if a.f == b.f {
+                    continue;
+                }
+                min_foe = min_foe.min((a.x - b.x).hypot(a.y - b.y));
+            }
+        }
+        println!("combat fighting={fighting} min_enemy_dist={min_foe:.2}");
     }
     let stuck = world.units.iter().filter(|u| u.stuck_t > 0.8).count();
     let walking = world.units.iter().filter(|u| u.act == sim::Act::Walk).count();
