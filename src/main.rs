@@ -407,6 +407,42 @@ fn dump(args: &[String]) {
         world.army_wp,
         world.army_size
     );
+    {
+        let dist: Vec<Option<f32>> = (0..3)
+            .map(|f| {
+                world.war_target[f].map(|t| {
+                    ((world.army_pos[f].0 - t.0).powi(2) + (world.army_pos[f].1 - t.1).powi(2)).sqrt()
+                })
+            })
+            .collect();
+        println!(
+            "war fights={} deaths={} army_hp={:?} dist={:?}",
+            world.fights, world.deaths, world.army_hp, dist
+        );
+        let mut wet_units = 0;
+        let mut out_units = 0;
+        for u in world.units.iter().filter(|u| !u.dead) {
+            if u.x < 0.0 || u.y < 0.0 || u.x >= sim::W as f32 || u.y >= sim::H as f32 {
+                out_units += 1;
+                continue;
+            }
+            let t = world.terrain[(u.y as usize) * sim::W + u.x as usize];
+            if !t.passable() {
+                wet_units += 1;
+            }
+        }
+        let wet_buildings = world
+            .buildings
+            .iter()
+            .filter(|b| {
+                let t = world.terrain[(b.y as usize).min(sim::H - 1) * sim::W + (b.x as usize).min(sim::W - 1)];
+                !t.passable()
+            })
+            .count();
+        println!(
+            "invalid wet_units={wet_units} out_units={out_units} wet_buildings={wet_buildings}"
+        );
+    }
     let stuck = world.units.iter().filter(|u| u.stuck_t > 0.8).count();
     let walking = world.units.iter().filter(|u| u.act == sim::Act::Walk).count();
     let frozen = world.units.iter().filter(|u| u.still_t > 1.2).count();
