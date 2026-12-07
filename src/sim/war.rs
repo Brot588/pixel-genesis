@@ -94,8 +94,12 @@ impl World {
                     None => continue,
                 }
             }
-            let mut dist = vec![u16::MAX; W * H];
-            let mut q = std::collections::VecDeque::with_capacity(4096);
+            // 原地重置复用上一轮的缓冲：战争期间每 0.8 秒、每族一次全图 BFS，
+            // 每次新分配 128KB 纯属浪费。
+            let terrain = &self.terrain;
+            let dist = &mut self.flow[f];
+            dist.fill(u16::MAX);
+            let mut q = std::collections::VecDeque::with_capacity(8192);
             dist[start] = 0;
             q.push_back(start);
             while let Some(i) = q.pop_front() {
@@ -121,12 +125,12 @@ impl World {
                         continue;
                     }
                     let j = ny as usize * W + nx as usize;
-                    if dist[j] != u16::MAX || !self.terrain[j].passable() {
+                    if dist[j] != u16::MAX || !terrain[j].passable() {
                         continue;
                     }
                     if dx != 0 && dy != 0 {
-                        if !self.terrain[y * W + nx as usize].passable()
-                            || !self.terrain[ny as usize * W + x].passable()
+                        if !terrain[y * W + nx as usize].passable()
+                            || !terrain[ny as usize * W + x].passable()
                         {
                             continue;
                         }
@@ -135,7 +139,6 @@ impl World {
                     q.push_back(j);
                 }
             }
-            self.flow[f] = dist;
             self.flow_dst[f] = Some(dst);
             self.flow_t[f] = 0.8;
         }
@@ -495,7 +498,7 @@ impl World {
             let mood = self.factions[f].mood;
             let hungry = food < 25.0;
             let ambitious = self.ambition[f] > 0.42 && army >= 6;
-            let want = army >= 6 && (worst < -12.0 || mood != Mood::Peace || ambitious);
+            let want = army >= 6 && (worst < -8.0 || mood != Mood::Peace || ambitious);
 
             let votes_for = army / 2
                 + if mood != Mood::Peace { 2 } else { 0 }

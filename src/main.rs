@@ -215,6 +215,17 @@ fn tool_cost(t: Tool) -> &'static str {
     }
 }
 
+/// 神力的真实消耗（和 tool_cost 的展示文案保持一致，底栏用它判断够不够放）
+fn tool_price(t: Tool) -> f32 {
+    match t {
+        Tool::Raise | Tool::Lower => 0.6,
+        Tool::Fire => 8.0,
+        Tool::Bolt => 30.0,
+        Tool::Bless => 18.0,
+        _ => 12.0,
+    }
+}
+
 fn tool_desc(t: Tool) -> &'static str {
     match t {
         Tool::Raise => "抬升地形，拖拽可连续改造",
@@ -247,6 +258,8 @@ fn dump(args: &[String]) {
     let mut secs = 90.0f32;
     let mut out = "dump.ppm".to_string();
     let mut seed: u64 = 0x5eed_1234_abcd;
+    let mut zoom: Option<f32> = None;
+    let mut focus: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -262,6 +275,15 @@ fn dump(args: &[String]) {
                 seed = args[i + 1].parse().unwrap_or(seed);
                 i += 1;
             }
+            // 近景截图：--zoom 2 --focus 1 可以把镜头怼到兽人首都，用来检查人物/建筑细节
+            "--zoom" if i + 1 < args.len() => {
+                zoom = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--focus" if i + 1 < args.len() => {
+                focus = args[i + 1].parse().ok();
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
@@ -272,7 +294,21 @@ fn dump(args: &[String]) {
     }
     let mut frame = Frame::new();
     frame.show_minimap = false;
-    let cam = Cam { x: 0.0, y: 0.0, z: SW as f32 / VW as f32 };
+    let cam = match (zoom, focus) {
+        (None, None) => Cam { x: 0.0, y: 0.0, z: SW as f32 / VW as f32 },
+        _ => {
+            let z = zoom.unwrap_or(2.0).clamp(0.25, 6.0);
+            let (fx, fy) = match focus {
+                Some(f) if f < 3 => (world.factions[f].cx, world.factions[f].cy),
+                _ => (VW as f32 / sim::TILE as f32 * 0.5, VH as f32 / sim::TILE as f32 * 0.5),
+            };
+            Cam {
+                x: fx * sim::TILE as f32 - SW as f32 / z * 0.5,
+                y: fy * sim::TILE as f32 - SH as f32 / z * 0.5,
+                z,
+            }
+        }
+    };
     frame.draw(&mut world, &cam, None, Tool::Raise);
     println!(
         "pop {} / {} / {}   faith {:.0}/{:.0}/{:.0}   food {:.0}/{:.0}/{:.0}   wood {:.0}/{:.0}/{:.0}   stone {:.0}/{:.0}/{:.0}   year {}",
@@ -464,6 +500,26 @@ fn dump(args: &[String]) {
                 !t.passable()
             })
             .count();
+        if wet_buildings > 0 {
+            // 建筑泡在水/岩里多半是地形被改过（陨石、下沉、河流改道）留下的，
+            // 打出来才知道是哪一族哪种建筑，方便定位
+            for b in world.buildings.iter().filter(|b| {
+                let t = world.terrain[(b.y as usize).min(sim::H - 1) * sim::W + (b.x as usize).min(sim::W - 1)];
+                !t.passable()
+            }) {
+                let i = (b.y as usize).min(sim::H - 1) * sim::W + (b.x as usize).min(sim::W - 1);
+                println!(
+                    "  wet building: {} {} at ({:.1},{:.1}) terrain={:?} build={:.2} hp={:.0}",
+                    sim::FACTION_CN[b.f as usize],
+                    b.kind.name(),
+                    b.x,
+                    b.y,
+                    world.terrain[i],
+                    b.build,
+                    b.hp
+                );
+            }
+        }
         println!(
             "invalid wet_units={wet_units} out_units={out_units} wet_buildings={wet_buildings}"
         );
@@ -527,8 +583,8 @@ impl Layout {
         let area = Rect::new(
             M,
             TOP_H + STRIP_H + M,
-            (sw - M * 2.0 - panel_w).max(160.0),
-            (sh - (TOP_H + STRIP_H + M) - BOT_H - M).max(120.0),
+            (sw - M * 2.0 - panel_w).max(80.0),
+            (sh - (TOP_H + STRIP_H + M) - BOT_H - M).max(80.0),
         );
         let scale = (area.w / SW as f32).min(area.h / SH as f32).max(0.2);
         let dw = SW as f32 * scale;
@@ -594,6 +650,8 @@ async fn game(
     let mut holding = false;
     let mut pan_drag = false;
     let mut log_scroll: usize = 0;
+    // 编年史折行缓存：(log_seq, scroll, 栏宽, [(折行结果, tone)])
+    let mut log_cache: (u32, usize, f32, Vec<(Vec<String>, u8)>) = (u32::MAX, 0, 0.0, Vec::new());
     let mut frames = 0u32;
     let mut overlay: Option<String> = None;
     let mut detail: Option<usize> = std::env::args()
@@ -604,8 +662,10 @@ async fn game(
     let mut timeout_seen = shot.is_some();
     let mut defeat_seen = shot.is_some();
     let mut alert: Option<(String, f32, u8)> = None;
+    let mut alert_queue: std::collections::VecDeque<(String, u8)> = std::collections::VecDeque::new();
     let mut seen_seq = world.log_seq;
     let mut autosave_t = 60.0f32;
+    let mut reforge_arm = 0.0f32;
     let mut tut_t = 0.0f32;
     let mut tut_done = shot.is_some();
     let save_path = "save.pgx";
@@ -626,24 +686,49 @@ async fn game(
             acc = 0.0;
         }
         toast.t -= dt;
+        if reforge_arm > 0.0 {
+            reforge_arm = (reforge_arm - dt).max(0.0);
+        }
         autosave_t -= dt;
         if autosave_t <= 0.0 {
             autosave_t = 60.0;
-            let _ = world.save_to("autosave.pgx");
+            if let Err(e) = world.save_to("autosave.pgx") {
+                // 磁盘满 / 无权限时静默失败会让人以为有自动存档
+                toast.set(&format!("自动存档失败：{e}"));
+            }
         }
         if !tut_done {
             tut_t += dt;
-            if tut_t > 15.0 {
+            // 拖地图也算"上手了"：旧版只有点中单位或放神力才算，拖了半天地图引导还在
+            if tut_t > 15.0 || panning || pan_drag {
                 tut_done = true;
             }
         }
         if world.log_seq != seen_seq {
+            // 一个 tick 可能一口气产生好几条大事（宣战 + 盟友参战 + 首领战死）。
+            // 旧版只取 log.last()，前面的全被吞掉，玩家只看到最后一条。
+            let added = world.log_seq.wrapping_sub(seen_seq) as usize;
             seen_seq = world.log_seq;
-            if let Some(e) = world.log.last() {
-                if e.tone >= 1 {
-                    alert = Some((format!("{}年 {}", e.year, e.text), 4.5, e.tone));
-                    sfx.on_event(&e.text, e.tone);
-                }
+            let take = added.min(world.log.len());
+            let mut newest_first: Vec<(String, u8)> = world
+                .log
+                .iter()
+                .rev()
+                .take(take)
+                .filter(|e| e.tone >= 1)
+                .map(|e| (format!("{}年 {}", e.year, e.text), e.tone))
+                .collect();
+            newest_first.reverse();
+            for (text, tone) in newest_first {
+                alert_queue.push_back((text, tone));
+            }
+            if let Some((text, tone)) = alert_queue.back() {
+                sfx.on_event(text, *tone);
+            }
+        }
+        if alert.is_none() {
+            if let Some((text, tone)) = alert_queue.pop_front() {
+                alert = Some((text, 4.5, tone));
             }
         }
         if let Some((_, t, _)) = &mut alert {
@@ -753,9 +838,13 @@ async fn game(
         }
 
         if is_key_pressed(KeyCode::F5) {
+            // 覆盖前留一份上一版存档，手滑存错还能退回去
+            if std::path::Path::new(save_path).exists() {
+                let _ = std::fs::copy(save_path, format!("{save_path}.bak"));
+            }
             match world.save_to(save_path) {
                 Ok(()) => toast.set("已存档"),
-                Err(_) => toast.set("存档失败"),
+                Err(e) => toast.set(&format!("存档失败：{e}")),
             }
         }
         if is_key_pressed(KeyCode::F9) {
@@ -763,9 +852,24 @@ async fn game(
                 world = nw;
                 let (fx, fy) = (world.factions[0].cx, world.factions[0].cy);
                 center_on(&mut cam, fx, fy);
+                // 读档换了一个世界：所有指向旧世界的 UI 状态都要清掉，
+                // 否则会拿旧世界的选中单位 id 去新世界里找，还会把旧编年史当成新事件弹提示。
+                selected = None;
+                holding = false;
+                dragging = false;
+                pan_drag = false;
+                last_tile = None;
+                detail = None;
+                alert = None;
+                overlay = None;
+                log_scroll = 0;
+                seen_seq = world.log_seq;
+                victory_seen = world.wonder_owner != 255;
+                timeout_seen = world.year() > world.goal_year;
+                defeat_seen = world.patron != 255 && world.fallen[world.patron as usize];
                 toast.set("读档完成");
             } else {
-                toast.set("没有找到存档");
+                toast.set("没有可用的存档（缺失或已损坏）");
             }
         }
         if is_key_pressed(KeyCode::Space) || is_key_pressed(KeyCode::P) {
@@ -1122,9 +1226,31 @@ async fn game(
         } else {
             "1×".to_string()
         };
-        draw_rectangle(left - 6.0, TOP_H * 0.5 - 8.0, ui.width(&speed_label, 11.0) + 12.0, 16.0, Color::new(0.09, 0.09, 0.13, 1.0));
+        // 速度牌做成可点的：只有键盘能暂停/加速时，鼠标用户找不到入口
+        let speed_w = ui.width(&speed_label, 11.0);
+        let srect = Rect::new(left - 6.0, TOP_H * 0.5 - 9.0, speed_w + 12.0, 18.0);
+        let speed_hov = srect.contains(vec2(mx, my));
+        draw_rectangle(
+            srect.x,
+            srect.y,
+            srect.w,
+            srect.h,
+            if speed_hov { Color::new(0.15, 0.15, 0.20, 1.0) } else { Color::new(0.09, 0.09, 0.13, 1.0) },
+        );
+        draw_rectangle_lines(
+            srect.x,
+            srect.y,
+            srect.w,
+            srect.h,
+            1.0,
+            if paused { BAD } else if speed_hov { GOLD } else { EDGE },
+        );
         ui.mid(&speed_label, left, TOP_H * 0.5, 11.0, if paused { BAD } else { DIM });
-        left += ui.width(&speed_label, 11.0) + 18.0;
+        if speed_hov && is_mouse_button_pressed(MouseButton::Left) {
+            paused = !paused;
+            sfx.click();
+        }
+        left += speed_w + 18.0;
         if world.patron != 255 {
             let p = world.patron as usize;
             let label = format!("主保 {}", sim::FACTION_CN[p]);
@@ -1179,7 +1305,7 @@ async fn game(
         let btn_y = by + 11.0;
         let gap = 4.0;
         let slots = 10.0;
-        let bw = ((sw - M * 2.0 - gap * (slots - 1.0)) / slots).max(30.0);
+        let bw = ((sw - M * 2.0 - gap * (slots - 1.0)) / slots).max(20.0);
         let mut bx = M;
         let mut hovered_tool: Option<Tool> = None;
 
@@ -1221,6 +1347,8 @@ async fn game(
             let r = Rect::new(bx, btn_y, bw, btn_h);
             let active = !hand && *t == tool;
             let hovered = r.contains(vec2(mx, my));
+            // 神力不够时按钮整块压暗：以前只有点下去才弹"神力不足"，看不出为什么放不出来
+            let afford = world.power >= tool_price(*t);
             let bg = if active {
                 Color::new(0.19, 0.16, 0.08, 1.0)
             } else if hovered {
@@ -1235,16 +1363,38 @@ async fn game(
                 r.w - 1.0,
                 r.h - 1.0,
                 1.0,
-                if active { GOLD } else { EDGE },
+                if active {
+                    GOLD
+                } else if !afford {
+                    Color::new(0.11, 0.11, 0.14, 1.0)
+                } else {
+                    EDGE
+                },
             );
             ui.centered(
                 tool_name(*t),
                 r.x + r.w * 0.5,
                 r.y + 14.0,
                 12.0,
-                if active { GOLD } else { TEXT },
+                if active {
+                    GOLD
+                } else if afford {
+                    TEXT
+                } else {
+                    Color::new(0.40, 0.40, 0.46, 1.0)
+                },
             );
-            ui.centered(tool_cost(*t), r.x + r.w * 0.5, r.y + 27.0, 9.0, Color::new(0.52, 0.46, 0.30, 1.0));
+            ui.centered(
+                tool_cost(*t),
+                r.x + r.w * 0.5,
+                r.y + 27.0,
+                9.0,
+                if afford {
+                    Color::new(0.52, 0.46, 0.30, 1.0)
+                } else {
+                    Color::new(0.46, 0.24, 0.24, 1.0)
+                },
+            );
             if hovered {
                 hovered_tool = Some(*t);
             }
@@ -1252,27 +1402,79 @@ async fn game(
                 tool = *t;
                 hand = false;
                 sfx.click();
+                if !afford {
+                    toast.set("神力不足，先等它回复或祝福信徒");
+                }
             }
             bx += bw + gap;
         }
 
-        // 重铸
+        // 重铸：先武装一次，再点一次才真的重开——误点一下就丢掉整局是不可接受的
         let rr = Rect::new(bx, btn_y, bw, btn_h);
         let rh = rr.contains(vec2(mx, my));
+        let armed = reforge_arm > 0.0;
         draw_rectangle(
             rr.x,
             rr.y,
             rr.w,
             rr.h,
-            if rh { Color::new(0.16, 0.09, 0.10, 1.0) } else { Color::new(0.10, 0.06, 0.07, 1.0) },
+            if armed {
+                Color::new(0.34, 0.10, 0.12, 1.0)
+            } else if rh {
+                Color::new(0.16, 0.09, 0.10, 1.0)
+            } else {
+                Color::new(0.10, 0.06, 0.07, 1.0)
+            },
         );
-        draw_rectangle_lines(rr.x + 0.5, rr.y + 0.5, rr.w - 1.0, rr.h - 1.0, 1.0, Color::new(0.32, 0.16, 0.19, 1.0));
-        ui.centered("重铸", rr.x + rr.w * 0.5, rr.y + rr.h * 0.5, 11.0, Color::new(0.90, 0.62, 0.62, 1.0));
+        draw_rectangle_lines(
+            rr.x + 0.5,
+            rr.y + 0.5,
+            rr.w - 1.0,
+            rr.h - 1.0,
+            1.0,
+            if armed { BAD } else { Color::new(0.32, 0.16, 0.19, 1.0) },
+        );
+        ui.centered(
+            if armed { "确认重铸?" } else { "重铸" },
+            rr.x + rr.w * 0.5,
+            rr.y + 14.0,
+            11.0,
+            if armed { Color::new(1.0, 0.80, 0.80, 1.0) } else { Color::new(0.90, 0.62, 0.62, 1.0) },
+        );
+        ui.centered(
+            if armed { format!("{reforge_arm:.0} 秒") } else { "新世界".to_string() }.as_str(),
+            rr.x + rr.w * 0.5,
+            rr.y + 27.0,
+            9.0,
+            Color::new(0.52, 0.36, 0.38, 1.0),
+        );
         if rh && is_mouse_button_pressed(MouseButton::Left) {
-            world = World::new(seed_from_clock());
-            let (fx, fy) = (world.factions[0].cx, world.factions[0].cy);
-            center_on(&mut cam, fx, fy);
-            toast.set("世界重铸");
+            if armed {
+                reforge_arm = 0.0;
+                world = World::new(seed_from_clock());
+                let (fx, fy) = (world.factions[0].cx, world.factions[0].cy);
+                center_on(&mut cam, fx, fy);
+                // 换世界后同样要清掉所有指向旧世界的界面状态
+                selected = None;
+                holding = false;
+                dragging = false;
+                pan_drag = false;
+                last_tile = None;
+                detail = None;
+                alert = None;
+                overlay = None;
+                log_scroll = 0;
+                seen_seq = world.log_seq;
+                victory_seen = false;
+                timeout_seen = false;
+                defeat_seen = false;
+                autosave_t = 60.0;
+                toast.set("世界重铸");
+                sfx.chime();
+            } else {
+                reforge_arm = 4.0;
+                toast.set("再点一次「重铸」确认，当前世界会被丢弃");
+            }
         }
 
         /* 工具说明（悬停时浮在底栏上方） */
@@ -1315,15 +1517,26 @@ async fn game(
             let list_bottom = py + ph - graph_h - 30.0;
             let text_w = PANEL_W - 26.0;
             let line_h = 13.0;
+            // 折行结果缓存：折行要逐字符 measure_text，160 条每帧重算在侧栏开着时
+            // 是白烧 CPU。只在编年史内容、滚动位置或栏宽变化时重算。
+            if log_cache.0 != world.log_seq || log_cache.1 != log_scroll || (log_cache.2 - text_w).abs() > 0.5 {
+                log_cache.0 = world.log_seq;
+                log_cache.1 = log_scroll;
+                log_cache.2 = text_w;
+                log_cache.3.clear();
+                for e in world.log.iter().rev().skip(log_scroll) {
+                    let text = format!("{}年 {}", e.year, e.text);
+                    let lines = ui.wrap(&text, 10.0, text_w, 2);
+                    log_cache.3.push((lines, e.tone));
+                }
+            }
             let mut ly = list_top;
-            for e in world.log.iter().rev().skip(log_scroll) {
-                let c = match e.tone {
+            for (lines, tone) in &log_cache.3 {
+                let c = match tone {
                     1 => GOOD,
                     2 => BAD,
                     _ => TEXT,
                 };
-                let text = format!("{}年 {}", e.year, e.text);
-                let lines = ui.wrap(&text, 10.0, text_w, 2);
                 let h = lines.len() as f32 * line_h + 2.0;
                 if ly + h > list_bottom {
                     break;

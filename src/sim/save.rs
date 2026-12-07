@@ -1,10 +1,51 @@
 //! 存档：自定义二进制格式，读档时逐字段还原。
+//!
+//! 安全边界：
+//! - 读档全程做边界与上限校验，不依赖 panic 兜底（`catch_unwind` 只作为最后一道防线）。
+//! - 尾部带 CRC32；写入走「临时文件 + rename」，中途断电不会破坏上一份好存档。
 
 use super::*;
 
+/// 存档体积上限：正常一个世界 1–3 MB，超过 64 MB 一律视为损坏/恶意
+const MAX_SAVE_BYTES: usize = 64 << 20;
+
+/// CRC32（IEEE 802.3，反射多项式 0xEDB88320），用来发现存档被截断或改写
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, e) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *e = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc = table[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// 先写同目录临时文件再 rename 覆盖：任何时刻磁盘上都有一份完整的存档
+fn write_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = format!("{path}.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
 impl World {
     pub fn save_to(&self, path: &str) -> std::io::Result<()> {
-        use std::io::Write;
         let mut b: Vec<u8> = Vec::with_capacity(1 << 20);
         fn f32b(b: &mut Vec<u8>, v: f32) {
             b.extend_from_slice(&v.to_le_bytes());
@@ -160,8 +201,23 @@ impl World {
                 b.push(self.trade[f][g] as u8);
             }
         }
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(&b)
+        // —— PGX5 之后的可选尾部（纯追加，旧存档没有也能读）——
+        b.extend_from_slice(b"PGX5X");
+        let mut tail: Vec<u8> = Vec::with_capacity(48);
+        for f in 0..3 {
+            for g in 0..3 {
+                tail.push(self.alliance[f][g] as u8);
+            }
+        }
+        tail.extend_from_slice(&self.fights.to_le_bytes());
+        tail.extend_from_slice(&self.deaths.to_le_bytes());
+        for f in 0..3 {
+            tail.extend_from_slice(&self.peace_t[f].to_le_bytes());
+        }
+        b.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+        b.extend_from_slice(&tail);
+        b.extend_from_slice(&crc32(&b).to_le_bytes());
+        write_atomic(path, &b)
     }
 
     /// 读档入口：损坏或旧版本的存档不会把游戏搞崩，直接返回 None
@@ -173,12 +229,22 @@ impl World {
     }
 
     fn load_bytes(b: &[u8]) -> Option<World> {
-        if b.len() < 8 || &b[0..4] != b"PGX5" {
+        if b.len() < 8 || &b[0..4] != b"PGX5" || b.len() > MAX_SAVE_BYTES {
             return None;
         }
         let mut o = 4usize;
+        // 所有读取宏都先做边界检查：越界直接判定存档损坏并返回 None，
+        // 不再依赖索引 panic + catch_unwind 兜底（那样既慢又会在 stderr 刷噪声）。
+        macro_rules! need {
+            ($n:expr) => {{
+                if o.checked_add($n)? > b.len() {
+                    return None;
+                }
+            }};
+        }
         macro_rules! u32b {
             () => {{
+                need!(4);
                 let v = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
                 o += 4;
                 v
@@ -186,6 +252,7 @@ impl World {
         }
         macro_rules! u16b {
             () => {{
+                need!(2);
                 let v = u16::from_le_bytes([b[o], b[o + 1]]);
                 o += 2;
                 v
@@ -193,6 +260,7 @@ impl World {
         }
         macro_rules! u64b {
             () => {{
+                need!(8);
                 let mut t = [0u8; 8];
                 t.copy_from_slice(&b[o..o + 8]);
                 o += 8;
@@ -201,6 +269,7 @@ impl World {
         }
         macro_rules! f32b {
             () => {{
+                need!(4);
                 let mut t = [0u8; 4];
                 t.copy_from_slice(&b[o..o + 4]);
                 o += 4;
@@ -209,6 +278,7 @@ impl World {
         }
         macro_rules! u8b {
             () => {{
+                need!(1);
                 let v = b[o];
                 o += 1;
                 v
@@ -217,9 +287,20 @@ impl World {
         macro_rules! strb {
             () => {{
                 let n = u16b!() as usize;
+                need!(n);
                 let s = String::from_utf8_lossy(&b[o..o + n]).to_string();
                 o += n;
                 s
+            }};
+        }
+        /// 长度字段统一走这里：上限不对就说明存档不是被截断就是被改过
+        macro_rules! count {
+            ($max:expr) => {{
+                let v = u32b!() as usize;
+                if v > $max {
+                    return None;
+                }
+                v
             }};
         }
 
@@ -234,6 +315,7 @@ impl World {
         w.terrain.clear();
         for _ in 0..n {
             let v = u8b!();
+            // 旧版这里把 8（Terrain::Road）兜底成了 Ash，读档后全图道路变焦土。
             let t = match v {
                 0 => Terrain::Water,
                 1 => Terrain::Sand,
@@ -242,7 +324,9 @@ impl World {
                 4 => Terrain::Forest,
                 5 => Terrain::Rock,
                 6 => Terrain::Snow,
-                _ => Terrain::Ash,
+                7 => Terrain::Ash,
+                8 => Terrain::Road,
+                _ => return None,
             };
             w.terrain.push(t);
         }
@@ -259,12 +343,15 @@ impl World {
             w.rock_hp.push(u8b!());
         }
         w.units.clear();
-        let uc = u32b!() as usize;
+        let uc = count!(MAX_UNITS);
         for _ in 0..uc {
             let id = u32b!();
             let x = f32b!();
             let y = f32b!();
             let f = u8b!();
+            if f >= 3 || !x.is_finite() || !y.is_finite() {
+                return None;
+            }
             let job = match u8b!() {
                 0 => Job::Villager,
                 1 => Job::Warrior,
@@ -341,14 +428,19 @@ impl World {
                 hero_name,
                 kills,
                 dead,
+                walk_t: 0.0,
+                face: 1,
             });
         }
         w.buildings.clear();
-        let bc = u32b!() as usize;
+        let bc = count!(4096);
         for _ in 0..bc {
             let x = f32b!();
             let y = f32b!();
             let f = u8b!();
+            if f >= 3 || !x.is_finite() || !y.is_finite() {
+                return None;
+            }
             let kind = match u8b!() {
                 0 => Kind::House,
                 1 => Kind::Granary,
@@ -365,10 +457,13 @@ impl World {
             w.buildings.push(Building { x, y, f, kind, hp, build, cool });
         }
         w.animals.clear();
-        let ac = u32b!() as usize;
+        let ac = count!(MAX_ANIMALS);
         for _ in 0..ac {
             let x = f32b!();
             let y = f32b!();
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
             let kind = if u8b!() == 0 { AnimalKind::Deer } else { AnimalKind::Wolf };
             let hp = f32b!();
             let dir = f32b!();
@@ -397,10 +492,13 @@ impl World {
         }
         for f in 0..3 {
             w.outposts[f].clear();
-            let oc = u32b!() as usize;
+            let oc = count!(16);
             for _ in 0..oc {
                 let x = f32b!();
                 let y = f32b!();
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
                 let founded = f32b!();
                 let name = strb!();
                 w.outposts[f].push(Outpost {
@@ -415,7 +513,7 @@ impl World {
             w.farm_quota[f] = vec![0; w.outposts[f].len()];
         }
         w.log.clear();
-        let lc = u32b!() as usize;
+        let lc = count!(4096);
         for _ in 0..lc {
             let year = u32b!();
             let tone = u8b!();
@@ -423,7 +521,7 @@ impl World {
             w.log.push(Event { year, tone, text });
         }
         w.continents.clear();
-        let cc = u32b!() as usize;
+        let cc = count!(64);
         for _ in 0..cc {
             let x = f32b!();
             let y = f32b!();
@@ -432,7 +530,7 @@ impl World {
             w.continents.push(Continent { name, x, y, area });
         }
         w.history.clear();
-        let hc = u32b!() as usize;
+        let hc = count!(100_000);
         for _ in 0..hc {
             let mut h = [0u16; 3];
             for v in h.iter_mut() {
@@ -451,18 +549,21 @@ impl World {
             } else {
                 None
             };
-            let kc = u32b!() as usize;
+            let kc = count!(64);
             w.known[f].clear();
             for _ in 0..kc {
                 let x = f32b!();
                 let y = f32b!();
                 let who = u8b!();
+                if who >= 3 {
+                    return None;
+                }
                 w.known[f].push((x, y, who));
             }
             w.ambition[f] = f32b!();
         }
         w.goals.clear();
-        let gc = u32b!() as usize;
+        let gc = count!(64);
         for _ in 0..gc {
             let year = u32b!();
             let done = u8b!() != 0;
@@ -473,11 +574,23 @@ impl World {
         w.goal_year = u32b!();
         w.wonder_owner = u8b!();
         w.patron = u8b!();
+        if w.wonder_owner > 2 && w.wonder_owner != 255 {
+            return None;
+        }
+        if w.patron > 2 && w.patron != 255 {
+            return None;
+        }
         for f in 0..3 {
             w.era[f] = u8b!();
+            if w.era[f] == 0 || w.era[f] > 3 {
+                return None;
+            }
         }
         for f in 0..3 {
             w.doctrine[f] = u8b!();
+            if w.doctrine[f] > 3 {
+                return None;
+            }
         }
         for f in 0..3 {
             w.tech[f] = u16b!();
@@ -489,9 +602,80 @@ impl World {
                 w.trade[f][g] = u8b!() != 0;
             }
         }
-        w.age = age;
-        w.power = power;
+
+        // —— 可选尾部：同盟 / 战报 / 停战冷却 + CRC32 ——
+        // 旧存档（PGX5 裸格式）读到这里正好结束，直接接受；带尾部的存档必须过 CRC。
+        if o < b.len() {
+            need!(9);
+            if &b[o..o + 5] != b"PGX5X" {
+                return None;
+            }
+            let tail_len = u32::from_le_bytes([b[o + 5], b[o + 6], b[o + 7], b[o + 8]]) as usize;
+            o += 9;
+            need!(tail_len + 4);
+            let payload = &b[o..o + tail_len];
+            let stored = u32::from_le_bytes([
+                b[o + tail_len],
+                b[o + tail_len + 1],
+                b[o + tail_len + 2],
+                b[o + tail_len + 3],
+            ]);
+            if crc32(&b[..o + tail_len]) != stored {
+                return None;
+            }
+            if tail_len < 29 {
+                return None;
+            }
+            let mut t = 0usize;
+            for f in 0..3 {
+                for g in 0..3 {
+                    w.alliance[f][g] = payload[t] != 0;
+                    t += 1;
+                }
+            }
+            w.fights = u32::from_le_bytes([payload[t], payload[t + 1], payload[t + 2], payload[t + 3]]);
+            t += 4;
+            w.deaths = u32::from_le_bytes([payload[t], payload[t + 1], payload[t + 2], payload[t + 3]]);
+            t += 4;
+            for f in 0..3 {
+                w.peace_t[f] = f32::from_le_bytes([
+                    payload[t],
+                    payload[t + 1],
+                    payload[t + 2],
+                    payload[t + 3],
+                ])
+                .max(0.0);
+                t += 4;
+            }
+            o += tail_len + 4;
+        }
+        if o != b.len() {
+            // 既不是干净的旧格式，尾部也没对上：多半是文件被截断或拼接过
+            return None;
+        }
+
+        w.age = if age.is_finite() { age.max(0.0) } else { 0.0 };
+        w.power = if power.is_finite() { power.clamp(0.0, POWER_MAX) } else { POWER_MAX };
+
+        // 道路是「真正的地形」但 road / road_under 两个标记数组不存档：
+        // 读档后按地形重建，再跑一次 rebuild_land 把路补齐、把势力范围算回来。
+        for i in 0..W * H {
+            let is_road = w.terrain[i] == Terrain::Road;
+            w.road[i] = is_road as u8;
+            // 原始底土无法从存档恢复，统一按草地算；撤路时会退化成草地
+            w.road_under[i] = Terrain::Grass as u8;
+        }
+        w.land_rot = 0;
+        w.rebuild_land();
+        w.land_t = 1.0;
+        w.sample_terrain_bonus();
+        w.update_soil();
         w.dirty_all = true;
+        // 流场是缓存，目标可能已经变了：清掉让 update_flows 下个 tick 重算
+        for f in 0..3 {
+            w.flow_dst[f] = None;
+            w.flow_t[f] = 0.0;
+        }
         w.recount();
         for f in 0..3 {
             if let Some(t) = w.war_target[f] {

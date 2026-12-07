@@ -466,24 +466,59 @@ impl World {
                 }
             }
 
-            self.buildings.push(Building {
-                x: spot.0 + 1.0,
-                y: spot.1 + 1.0,
-                f: f as u8,
-                kind: Kind::House,
-                hp: 120.0,
-                build: 1.0,
-                cool: 0.0,
-            });
-            self.buildings.push(Building {
-                x: spot.0 - 2.0,
-                y: spot.1 + 2.0,
-                f: f as u8,
-                kind: Kind::Shrine,
-                hp: 90.0,
-                build: 1.0,
-                cool: 0.0,
-            });
+            // 初始建筑不能压在水/岩上：出生点常常挨着海岸或山脚，
+            // 旧版直接按固定偏移放，精灵首都的神龛有一局正好落在岩石里（wet_buildings=1）。
+            // 这里先试原偏移，不行就绕一圈找最近的可通行空地。
+            for (dx, dy, kind, hp) in [
+                (1.0f32, 1.0f32, Kind::House, 120.0f32),
+                (-2.0f32, 2.0f32, Kind::Shrine, 90.0f32),
+            ] {
+                let mut placed = false;
+                'search: for r in 0..7i32 {
+                    for a in 0..8 {
+                        let (ox, oy) = if r == 0 {
+                            (dx, dy)
+                        } else {
+                            let ang = a as f32 * 0.785;
+                            (dx + ang.cos() * r as f32, dy + ang.sin() * r as f32)
+                        };
+                        let (x, y) = (spot.0 + ox, spot.1 + oy);
+                        if !self.pass_at(x, y) {
+                            continue;
+                        }
+                        if self
+                            .buildings
+                            .iter()
+                            .any(|b| (b.x - x).hypot(b.y - y) < 2.2)
+                        {
+                            continue;
+                        }
+                        self.buildings.push(Building {
+                            x,
+                            y,
+                            f: f as u8,
+                            kind,
+                            hp,
+                            build: 1.0,
+                            cool: 0.0,
+                        });
+                        placed = true;
+                        break 'search;
+                    }
+                }
+                if !placed {
+                    // 实在找不到空地就退回聚落中心，至少不会泡在水里
+                    self.buildings.push(Building {
+                        x: spot.0,
+                        y: spot.1,
+                        f: f as u8,
+                        kind,
+                        hp,
+                        build: 1.0,
+                        cool: 0.0,
+                    });
+                }
+            }
         }
         self.log(0, format!("三族各自立起第一座神龛。"));
     }

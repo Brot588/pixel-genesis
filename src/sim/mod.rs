@@ -462,6 +462,10 @@ pub struct Unit {
     pub hero_name: u16,
     pub kills: u16,
     pub dead: bool,
+    /// 累积行走距离：步态相位由它推进，单位停下腿就停，不会原地抽搐
+    pub walk_t: f32,
+    /// 记忆的左右朝向（1 右 / -1 左）：带滞回，转身时不会在正面/背面之间来回闪
+    pub face: i8,
 }
 
 impl Unit {
@@ -876,6 +880,8 @@ impl World {
             hero_name: 0,
             kills: 0,
             dead: false,
+            walk_t: 0.0,
+            face: 1,
         });
         true
     }
@@ -1078,7 +1084,9 @@ impl World {
                 if d < 34.0 {
                     let g = kf as usize;
                     if g != f {
-                        self.factions[f].rel[g] -= 0.04 * dt * (1.0 - d / 34.0);
+                        // 边境压力：邻国营地越近掉得越快，但速率要克制——
+                        // 0.04/s 连续跑 1500 秒能把关系一路压到 -60，等于永久敌对
+                        self.factions[f].rel[g] -= 0.022 * dt * (1.0 - d / 34.0);
                     }
                 }
             }
@@ -1545,7 +1553,8 @@ impl World {
                     // 关系有上下限：打仗时往 -50 拉，和平往 +12 拉
                 let at_war = self.war_target[f].is_some();
                 let base = if at_war { -45.0 } else { 16.0 };
-                let mut v = r + (base - r) * 0.010 * dt;
+                // 和平期修复要快过边境压力，否则关系永远在 -60 以下徘徊
+                let mut v = r + (base - r) * 0.015 * dt;
                 v = v.clamp(-100.0, 100.0);
                 self.factions[f].rel[g] = v;
                 }
@@ -1740,11 +1749,40 @@ impl World {
         moved
     }
 
-    /// 沿某个方向探一段，中途和终点都能走才算通
+    /// 沿某个方向探一段，中途和终点都能走才算通。
+    /// 采样间隔必须小于 1 格：旧版只探 0.5×dist 和 dist 两点（间隔 0.95 格），
+    /// 一格宽的水带/岩带正好夹在两个采样点之间就会被判成"通"，
+    /// 单位一头扎进去再靠轴分离硬蹭。这里用增量步进，间隔压在 0.5 格左右。
     fn clear_path(&self, x: f32, y: f32, ang: f32, dist: f32) -> bool {
         let (s, c) = ang.sin_cos();
-        self.pass_at(x + c * dist * 0.5, y + s * dist * 0.5)
-            && self.pass_at(x + c * dist, y + s * dist)
+        let steps = ((dist / 0.6).ceil() as i32).clamp(2, 6);
+        let step = dist / steps as f32;
+        let (mut px, mut py) = (x + c * step, y + s * step);
+        for _ in 1..steps {
+            if !self.pass_at(px, py) {
+                return false;
+            }
+            px += c * step;
+            py += s * step;
+        }
+        self.pass_at(px, py)
+    }
+
+    /// 逃离某个点：朝反方向的远处走，但走的是带绕障的 move_to。
+    /// 原来这里是拿方向直接 step_unit，逃跑的人会一头顶在水边/山脚原地抖。
+    fn flee_from(&self, u: &mut Unit, fx: f32, fy: f32, dt: f32, spd: f32) {
+        let (mut dx, mut dy) = (u.x - fx, u.y - fy);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d < 0.01 {
+            dx = 1.0;
+            dy = 0.0;
+        } else {
+            dx /= d;
+            dy /= d;
+        }
+        let tx = (u.x + dx * 6.0).clamp(1.0, W as f32 - 1.0);
+        let ty = (u.y + dy * 6.0).clamp(1.0, H as f32 - 1.0);
+        self.move_to(u, tx, ty, dt, spd);
     }
 
     /// 朝目标走：直行不通就左右找一条最近的缝，记住上次绕行的方向，避免来回抖
@@ -1769,8 +1807,8 @@ impl World {
         if self.clear_path(u.x, u.y, want, probe) {
             chosen = Some(want);
         } else {
-            // 先按上次的偏好绕，左右各试几档
-            'outer: for step in [0.5f32, 0.95, 1.4, 1.85, 2.3] {
+            // 先按上次的偏好绕，左右各试几档（4 档足够覆盖 ±120°，再多纯属浪费探测）
+            'outer: for step in [0.5f32, 1.0, 1.5, 2.1] {
                 for &sgn in &[u.side, -u.side] {
                     let a = want + step * sgn;
                     if self.clear_path(u.x, u.y, a, probe) {
@@ -2210,10 +2248,7 @@ impl World {
         if u.rout_t > 0.0 {
             u.rout_t -= dt;
             u.act = Act::Flee;
-            let dx = u.x - home_x;
-            let dy = u.y - home_y;
-            let d = (dx * dx + dy * dy).sqrt().max(0.001);
-            self.step_unit(&mut u.x, &mut u.y, dx / d, dy / d, dt, 2.0);
+            self.move_to(u, home_x, home_y, dt, 2.0);
             u.morale = (u.morale + 4.0 * dt).min(100.0);
             return;
         }
@@ -2233,10 +2268,7 @@ impl World {
 
         if u.hp < u.maxhp * 0.32 && foe.is_some() {
             u.act = Act::Flee;
-            let dx = u.x - home_x;
-            let dy = u.y - home_y;
-            let d = (dx * dx + dy * dy).sqrt().max(0.001);
-            self.step_unit(&mut u.x, &mut u.y, dx / d, dy / d, dt, 2.1);
+            self.move_to(u, home_x, home_y, dt, 2.1);
             return;
         }
 
@@ -2252,28 +2284,33 @@ impl World {
             return;
         }
 
-        // 脚下或身边着火就往外跑
+        // 脚下或身边着火就往外跑。顺便记下最近的那处火在哪，逃跑方向要背离它。
         let ti = (u.y as usize) * W + u.x as usize;
-        let near_fire = self.burning.contains_key(&ti)
-            || [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)]
-                .iter()
-                .any(|(dx, dy)| {
-                    let nx = u.x as i32 + dx;
-                    let ny = u.y as i32 + dy;
-                    nx >= 0
-                        && ny >= 0
-                        && (nx as usize) < W
-                        && (ny as usize) < H
-                        && self.burning.contains_key(&((ny as usize) * W + nx as usize))
-                });
+        let mut fire_src: Option<(f32, f32)> = None;
+        if self.burning.contains_key(&ti) {
+            fire_src = Some((u.x, u.y));
+        } else {
+            for (dx, dy) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                let nx = u.x as i32 + dx;
+                let ny = u.y as i32 + dy;
+                if nx >= 0 && ny >= 0 && (nx as usize) < W && (ny as usize) < H {
+                    if self.burning.contains_key(&(ny as usize * W + nx as usize)) {
+                        fire_src = Some((nx as f32 + 0.5, ny as f32 + 0.5));
+                        break;
+                    }
+                }
+            }
+        }
+        let near_fire = fire_src.is_some();
         if near_fire {
             u.act = Act::Flee;
-            let (mut dx, dy) = (u.x - home_x, u.y - home_y);
-            if dx.abs() < 0.01 && dy.abs() < 0.01 {
-                dx = 1.0;
-            }
-            let d = (dx * dx + dy * dy).sqrt().max(0.001);
-            self.step_unit(&mut u.x, &mut u.y, dx / d, dy / d, dt, 2.3);
+            // 逃的是「火」，不是「家」：旧版朝远离家的方向跑，
+            // 人在家旁边着火时会朝着火的反方向——也就是自家房子——硬冲。
+            let (fx, fy) = match fire_src {
+                Some(p) => p,
+                None => (u.x, u.y),
+            };
+            self.flee_from(u, fx, fy, dt, 2.3);
             return;
         }
 
@@ -2306,10 +2343,7 @@ impl World {
                 }
             } else {
                 u.act = Act::Flee;
-                let dx = u.x - wx;
-                let dy = u.y - wy;
-                let d = (dx * dx + dy * dy).sqrt().max(0.001);
-                self.step_unit(&mut u.x, &mut u.y, dx / d, dy / d, dt, 2.2);
+                self.flee_from(u, wx, wy, dt, 2.2);
                 u.morale = (u.morale - 2.0 * dt).max(0.0);
             }
             return;
@@ -2323,10 +2357,7 @@ impl World {
                     if u.kind == UnitKind::Ranged && foe_dist < 2.0 {
                         u.act = Act::Flee;
                         let (tx, ty) = (self.units[j].x, self.units[j].y);
-                        let dx = u.x - tx;
-                        let dy = u.y - ty;
-                        let d = (dx * dx + dy * dy).sqrt().max(0.001);
-                        self.step_unit(&mut u.x, &mut u.y, dx / d, dy / d, dt, 2.0);
+                        self.flee_from(u, tx, ty, dt, 2.0);
                         return;
                     }
                     let mut reach = u.kind.range() + 0.2;
@@ -2379,8 +2410,8 @@ impl World {
                                 }
                             }
                             let g = self.units[j].f as usize;
-                            self.factions[f].rel[g] -= 0.35;
-                            self.factions[g].rel[f] -= 0.35;
+                            self.factions[f].rel[g] -= 0.18;
+                            self.factions[g].rel[f] -= 0.18;
                         }
                     } else {
                         u.act = Act::Walk;
@@ -2390,10 +2421,8 @@ impl World {
                     return;
                 } else if foe_dist < 6.5 {
                     u.act = Act::Flee;
-                    let dx = u.x - self.units[j].x;
-                    let dy = u.y - self.units[j].y;
-                    let d = (dx * dx + dy * dy).sqrt().max(0.001);
-                    self.step_unit(&mut u.x, &mut u.y, dx / d, dy / d, dt, 2.0);
+                    let (tx, ty) = (self.units[j].x, self.units[j].y);
+                    self.flee_from(u, tx, ty, dt, 2.0);
                     return;
                 }
             }
@@ -2432,11 +2461,8 @@ impl World {
             // 看到敌方单位就绕开（别送死）
             if foe.is_some() && foe_dist < 9.0 {
                 let (hx, hy) = (home_x, home_y);
-                let dx = u.x - hx;
-                let dy = u.y - hy;
-                let dd = (dx * dx + dy * dy).sqrt().max(0.01);
                 u.act = Act::Flee;
-                self.step_unit(&mut u.x, &mut u.y, dx / dd, dy / dd, dt, 2.2);
+                self.move_to(u, hx, hy, dt, 2.2);
                 u.dir_t = 0.0;
                 return;
             }
@@ -2961,9 +2987,18 @@ impl World {
             let (ox, oy) = (u.x, u.y);
             if let Some(j) = foe {
                 if bd.sqrt() < 5.0 {
-                    let g = self.units[j].f as usize;
-                    self.factions[u.f as usize].rel[g] -= 0.05;
-                    self.factions[g].rel[u.f as usize] -= 0.05;
+                    // 只有武装对峙才掉关系。旧版任何人擦肩而过都双向 -0.05/tick，
+                    // 一队人互相对峙每秒能掉十几点，几十秒就把关系钉死在 -100，
+                    // 收兵时怎么拉都拉不回来，世界就永远停不下来。
+                    let armed = u.job == Job::Warrior
+                        || u.job == Job::Leader
+                        || self.units[j].job == Job::Warrior
+                        || self.units[j].job == Job::Leader;
+                    if armed {
+                        let g = self.units[j].f as usize;
+                        self.factions[u.f as usize].rel[g] -= 0.02;
+                        self.factions[g].rel[u.f as usize] -= 0.02;
+                    }
                 }
             }
             self.decide(&mut u, foe, bd.sqrt(), dt);
@@ -2974,6 +3009,17 @@ impl World {
                 u.still_t += dt;
             } else if moved > 0.02 {
                 u.still_t = 0.0;
+            }
+            // 步态相位由实际位移推进：走得快腿动得快，被挤开/原地不动时腿不会空转
+            if matches!(u.act, Act::Walk | Act::Flee) {
+                u.walk_t += moved;
+            }
+            // 左右朝向带滞回：只有明显转过正前/正后才翻面，避免朝正上/正下时左右闪
+            let dc = u.dir.cos();
+            if dc > 0.2 {
+                u.face = 1;
+            } else if dc < -0.2 {
+                u.face = -1;
             }
             self.units[i] = u;
         }
@@ -3184,7 +3230,9 @@ impl World {
                             Kind::Shrine
                         } else if self.count_of(f, Kind::Tower) < 2 {
                             Kind::Tower
-                        } else if st.food < 30.0 && self.count_of(f, Kind::Granary) < 1 {
+                        } else if st.food < 70.0 && self.count_of(f, Kind::Granary) < 2 {
+                            // 兽人农夫占比最高、田产却最低，旧阈值（存粮<30 且只允许 1 座粮仓）
+                            // 让兽人常年处于半饥饿状态；这里放宽成"缺粮就补仓"
                             Kind::Granary
                         } else {
                             Kind::House
@@ -4845,6 +4893,85 @@ mod tests {
             assert_eq!(back.outposts[f].len(), w.outposts[f].len());
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 读档后道路必须还在：旧版把 Terrain::Road(8) 兜底成 Ash，全图道路会变焦土。
+    #[test]
+    fn roads_and_alliances_survive_save() {
+        let mut w = World::new(21);
+        for _ in 0..(120.0 / TICK) as usize {
+            w.tick(TICK);
+        }
+        let roads_before = w.terrain.iter().filter(|t| **t == Terrain::Road).count();
+        assert!(roads_before > 0, "跑两分钟后应该有土路");
+        // 手动造一个同盟和战报，确认尾部追加字段真的被写出去又读回来
+        w.alliance[0][1] = true;
+        w.alliance[1][0] = true;
+        w.fights = 4321;
+        w.deaths = 87;
+
+        let p = "save_roads.bin";
+        w.save_to(p).unwrap();
+        let back = World::load_from(p).expect("load failed");
+        let roads_after = back.terrain.iter().filter(|t| **t == Terrain::Road).count();
+        assert_eq!(roads_after, roads_before, "读档后道路数量应当不变");
+        assert_eq!(back.road.iter().filter(|r| **r != 0).count(), roads_before);
+        assert!(back.alliance[0][1] && back.alliance[1][0], "同盟应当被存档");
+        assert_eq!(back.fights, 4321);
+        assert_eq!(back.deaths, 87);
+        // 势力范围也要跟着回来
+        assert!(back.owner.iter().any(|o| *o != 255), "读档后应当有势力范围");
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// 存档被截断或改写一个字节都必须被拒绝，而不是读出一份错乱的世界。
+    #[test]
+    fn truncated_and_tampered_saves_are_rejected() {
+        let mut w = World::new(5);
+        for _ in 0..(30.0 / TICK) as usize {
+            w.tick(TICK);
+        }
+        let p = "save_tamper.bin";
+        w.save_to(p).unwrap();
+        let good = std::fs::read(p).unwrap();
+
+        // 截断：任何长度都不该读出世界
+        for cut in [8usize, 64, 1024, good.len() / 2, good.len() - 1] {
+            std::fs::write(p, &good[..cut]).unwrap();
+            assert!(World::load_from(p).is_none(), "截断到 {cut} 字节仍被接受");
+        }
+        // 改写正文中间一个字节：CRC 应当拦住
+        let mut bad = good.clone();
+        let mid = good.len() / 2;
+        bad[mid] ^= 0xFF;
+        std::fs::write(p, &bad).unwrap();
+        assert!(World::load_from(p).is_none(), "被篡改的存档仍被接受");
+        // 原样写回必须还能读
+        std::fs::write(p, &good).unwrap();
+        assert!(World::load_from(p).is_some());
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// 旧版 PGX5 裸存档（没有尾部）仍然要能读：尾部是纯追加的。
+    #[test]
+    fn legacy_save_without_tail_still_loads() {
+        let mut w = World::new(33);
+        for _ in 0..(20.0 / TICK) as usize {
+            w.tick(TICK);
+        }
+        let p = "save_legacy.bin";
+        w.save_to(p).unwrap();
+        let full = std::fs::read(p).unwrap();
+        // 找到尾部起点（"PGX5X"）并砍掉，模拟旧格式
+        let cut = full
+            .windows(5)
+            .position(|w| w == b"PGX5X")
+            .expect("新存档应当带尾部");
+        std::fs::write(p, &full[..cut]).unwrap();
+        let back = World::load_from(p).expect("旧格式存档应当仍可读");
+        assert_eq!(back.units.len(), w.units.len());
+        assert_eq!(back.counts, w.counts);
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]

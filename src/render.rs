@@ -17,7 +17,14 @@ pub struct Frame {
     world: Vec<u8>,
     mini: Vec<u8>,
     pub show_minimap: bool,
+    /// 暗角：每像素的量化档位 + 档位对应的 8.8 定点权重。
+    /// 暗角形状是静态的，构造时算一次，每帧只做整数乘法。
+    vig_idx: Vec<u8>,
+    vig_k: [u16; 32],
 }
+
+const VIG_EDGE: i32 = 26;
+const VIG_STRENGTH: f32 = 0.45;
 
 #[inline]
 fn palette(t: Terrain) -> [[u8; 3]; 3] {
@@ -158,7 +165,8 @@ fn art_parts(f: usize, rows: &[&str], y0: i32, flash: bool) -> Vec<Part> {
             }
             if let Some(mut c) = slot(f, ch) {
                 if flash {
-                    c = [255, 255, 255];
+                    // 和工具部件一样用暗红提亮。整片纯白在成群挨打时会像渲染白帧。
+                    c = mix_white(c);
                 }
                 out.push(p(x as i32, y as i32 + y0, w as i32, 1, c));
             }
@@ -269,11 +277,29 @@ fn body_rows(f: usize, step: usize) -> (Vec<&'static str>, Vec<&'static str>) {
 
 impl Frame {
     pub fn new() -> Self {
+        // 暗角档位表：k = 1 - min(dx,dy)*STRENGTH，量化到 32 档
+        let mut vig_idx = vec![0u8; (SW * SH) as usize];
+        for y in 0..SH {
+            let dy = (y.min(SH - 1 - y)).min(VIG_EDGE) as f32 / VIG_EDGE as f32;
+            for x in 0..SW {
+                let dx = (x.min(SW - 1 - x)).min(VIG_EDGE) as f32 / VIG_EDGE as f32;
+                let k = 1.0 - (dx.min(dy) * VIG_STRENGTH);
+                let q = ((1.0 - k) / VIG_STRENGTH * 31.0).round().clamp(0.0, 31.0) as u8;
+                vig_idx[(y * SW + x) as usize] = q;
+            }
+        }
+        let mut vig_k = [256u16; 32];
+        for (i, e) in vig_k.iter_mut().enumerate() {
+            let k = 1.0 - (i as f32 / 31.0) * VIG_STRENGTH;
+            *e = (k * 256.0).round() as u16;
+        }
         Frame {
             buf: vec![0; (SW * SH * 4) as usize],
             world: vec![0; (VW * VH * 4) as usize],
             mini: vec![0; W * H * 3],
             show_minimap: true,
+            vig_idx,
+            vig_k,
         }
     }
 
@@ -336,7 +362,9 @@ impl Frame {
                 let c = hash2(y as i32 + 3, x as i32 + 5);
                 let ox = 1 + (c * 3.0) as i32;
                 let oy = 1 + (hash2(x as i32 + 1, y as i32 + 9) * 2.0) as i32;
-                put(ox, oy + 1, 4, 4, [0x16, 0x35, 0x1a]);
+                // 树的右/下描边用和单位、建筑同一个 OUTLINE 色：
+                // 原来是一片偏绿的深色，树看起来比建筑"平"，三类物体不像同一套画法。
+                put(ox, oy + 1, 4, 4, OUTLINE);
                 put(ox, oy, 3, 3, [0x3c, 0x8a, 0x32]);
                 put(ox, oy, 1, 1, [0x63, 0xb3, 0x52]);
             }
@@ -456,11 +484,18 @@ impl Frame {
     }
 
     fn blend_all(&mut self, c: [u8; 3], a: f32) {
-        let ia = 1.0 - a;
+        if a <= 0.002 {
+            return;
+        }
+        // 全屏混合每帧要跑 50 万像素（夜晚 + 晨昏 + 天气 + 闪光最多叠加 3 次），
+        // 换成 8.8 定点整数乘加，省掉每像素 6 次浮点乘。
+        let ia = (((1.0 - a) * 256.0).round() as u16).min(256);
+        let fa = ((a * 256.0).round() as u16).min(256);
+        let (r, g, b) = (c[0] as u16 * fa, c[1] as u16 * fa, c[2] as u16 * fa);
         for px in self.buf.chunks_exact_mut(4) {
-            px[0] = (c[0] as f32 * a + px[0] as f32 * ia) as u8;
-            px[1] = (c[1] as f32 * a + px[1] as f32 * ia) as u8;
-            px[2] = (c[2] as f32 * a + px[2] as f32 * ia) as u8;
+            px[0] = ((px[0] as u16 * ia + r) >> 8).min(255) as u8;
+            px[1] = ((px[1] as u16 * ia + g) >> 8).min(255) as u8;
+            px[2] = ((px[2] as u16 * ia + b) >> 8).min(255) as u8;
         }
     }
 
@@ -522,7 +557,8 @@ impl Frame {
         }
 
         let f = (u.f as usize).min(2);
-        let flip = u.dir.cos() < 0.0;
+        // 朝向由模拟层带滞回地记住，渲染只读结果
+        let flip = u.face < 0;
         let flash = u.flash > 0.0;
 
         // 脚下投影：单位不再像贴纸浮在地面上
@@ -537,10 +573,11 @@ impl Frame {
             [0x14, 0x16, 0x12],
         );
 
-        // 四帧行走：中-左-中-右，配合 1px 上下起伏
+        // 四帧行走：中-左-中-右，配合 1px 上下起伏。
+        // 相位用模拟层累积的实际位移（walk_t），不用世界坐标：单位停下腿就停。
         let (phase, bob) = match u.act {
             Act::Walk | Act::Flee => {
-                let p = ((t * 7.5 + u.x * 0.9 + u.y * 0.3) as i32).rem_euclid(4);
+                let p = ((u.walk_t * 2.6) as i32).rem_euclid(4);
                 (p as usize, if p % 2 == 1 { -1 } else { 0 })
             }
             Act::Gather | Act::Farm | Act::Mine | Act::Build => {
@@ -550,8 +587,8 @@ impl Frame {
             Act::Fight => (0, if (u.act_t * 6.0) as i32 % 2 == 0 { -1 } else { 1 }),
             Act::Rest => (0, 2),
             _ => {
-                // 待机：缓慢呼吸
-                let p = ((t * 0.9 + u.x * 0.5) as i32).rem_euclid(4);
+                // 待机：缓慢呼吸。相位按 id 错开，整村人不会整齐划一地一起起伏
+                let p = ((t * 0.9 + (u.id % 97) as f32 * 0.37) as i32).rem_euclid(4);
                 (0, if p == 0 { -1 } else { 0 })
             }
         };
@@ -624,13 +661,20 @@ impl Frame {
                 (CLOTH[f][1] as f32 * 0.5) as u8,
                 (CLOTH[f][2] as f32 * 0.5) as u8,
             ];
-            parts.insert(0, p(1, 5, 2, 8, cape));
-            parts.insert(0, p(2, 4, 3, 1, [0x9a, 0x7a, 0x30]));
+            // 披风下摆跟着步态往后甩 1px，站着时垂下来
+            let sway = if matches!(u.act, Act::Walk | Act::Flee) {
+                if ((u.walk_t * 2.6) as i32).rem_euclid(2) == 0 { -1 } else { 0 }
+            } else {
+                0
+            };
+            parts.insert(0, p(1 + sway, 5, 2, 8, cape));
+            parts.insert(0, p(2 + sway, 4, 3, 1, [0x9a, 0x7a, 0x30]));
         }
 
-        // 同族也有深浅差异，避免整片一模一样
-        let variant = (((u.x * 7.0 + u.y * 3.0) as i32) & 1) as f32;
-        if variant > 0.5 && !flash {
+        // 同族也有深浅差异，避免整片一模一样。
+        // 必须按 id 取：旧版按世界坐标取，单位一走动就会在两种深浅之间来回闪。
+        let variant = (u.id.wrapping_mul(2_654_435_761) >> 16) & 1;
+        if variant == 1 && !flash {
             for part in parts.iter_mut() {
                 part.c = [
                     (part.c[0] as f32 * 0.86) as u8,
@@ -654,7 +698,25 @@ impl Frame {
             }
         }
 
-        let sxo = sx.round();
+        // 出招/挥工具的那一帧整个身体朝面向方向探出 1px（配合工具姿势形成"前冲"）
+        let lunge: i32 = match u.act {
+            Act::Fight => {
+                if (u.act_t * 6.0) as i32 % 2 == 0 {
+                    1
+                } else {
+                    0
+                }
+            }
+            Act::Gather | Act::Farm | Act::Mine | Act::Build => {
+                if phase == 2 {
+                    1
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        let sxo = (sx + if flip { -lunge as f32 } else { lunge as f32 } * cam.z).round();
         let syo = sy.round();
         self.fill_rect(
             sxo as i32 + 2,
@@ -739,15 +801,69 @@ impl Frame {
         let z = cam.z;
         let f = (b.f as usize).min(2);
         let flag = FACTION_BODY[f];
+
+        // 远景 LOD：缩得很小时建筑退化成族色块，和单位在 z<0.55 时的画法保持一致
+        if z < 0.55 {
+            let c = match b.kind {
+                Kind::Wonder => GOLD,
+                Kind::Shrine => [0xb0, 0xd8, 0xff],
+                _ => flag,
+            };
+            self.fill_rect(
+                (sx - 3.0 * z).round() as i32,
+                (sy - 6.0 * z).round() as i32,
+                (6.0 * z).round().max(2.0) as i32,
+                (8.0 * z).round().max(2.0) as i32,
+                c,
+            );
+            return;
+        }
+
+        // 建筑和单位用同一套描边语言：先画一遍扩 1px 的深色外框，再画填充。
+        // 只给"块面"（面积够大）描边，窗棂、砖缝这类细节不描，否则会糊成一片黑。
+        let mut rects: Vec<(i32, i32, i32, i32, [u8; 3])> = Vec::with_capacity(96);
         macro_rules! r {
-            ($x:expr, $y:expr, $w:expr, $h:expr, $c:expr) => {
-                self.fill_rect(
+            ($x:expr, $y:expr, $w:expr, $h:expr, $c:expr) => {{
+                let rw = ($w * z).round().max(1.0) as i32;
+                let rh = ($h * z).round().max(1.0) as i32;
+                rects.push((
                     (sx + $x * z).round() as i32,
                     (sy + $y * z).round() as i32,
-                    ($w * z).round().max(1.0) as i32,
-                    ($h * z).round().max(1.0) as i32,
+                    rw,
+                    rh,
                     $c,
-                )
+                ));
+            }};
+        }
+
+        // 半透明叠加层（烟、神光、奇观光晕）统一排在填充之后画，
+        // 否则会被后面的墙体/屋顶盖掉。
+        let mut overlays: Vec<(i32, i32, i32, i32, [u8; 3], f32)> = Vec::with_capacity(8);
+        macro_rules! ov {
+            ($x:expr, $y:expr, $w:expr, $h:expr, $c:expr, $a:expr) => {
+                overlays.push((
+                    (sx + $x * z) as i32,
+                    (sy + $y * z) as i32,
+                    ($w * z).max(1.0) as i32,
+                    ($h * z).max(1.0) as i32,
+                    $c,
+                    $a,
+                ))
+            };
+        }
+        macro_rules! flush {
+            () => {
+                for &(x, y, w, h, _) in &rects {
+                    if w * h >= 6 {
+                        self.fill_rect(x - 1, y - 1, w + 2, h + 2, OUTLINE);
+                    }
+                }
+                for &(x, y, w, h, c) in &rects {
+                    self.fill_rect(x, y, w, h, c);
+                }
+                for &(x, y, w, h, c, a) in &overlays {
+                    self.blend_rect(x, y, w, h, c, a);
+                }
             };
         }
 
@@ -767,13 +883,19 @@ impl Frame {
             // 料堆
             r!(-16.0, 7.0, 4.0, 3.0, [0x7a, 0x5a, 0x34]);
             r!(-15.0, 5.0, 3.0, 2.0, [0x8a, 0x6a, 0x40]);
+            flush!();
             return;
         }
 
         // 地面投影
         r!(-13.0, 7.0, 26.0, 2.4, [0x14, 0x18, 0x14]);
-        let lit = night > 0.35;
-        let win = if lit { [0xff, 0xd8, 0x7a] } else { [0x6a, 0x7e, 0x8a] };
+        // 窗户亮度跟着夜色渐变：旧版是 night>0.35 的硬阈值，入夜那一帧全村窗户会同时"啪"地亮起
+        let glow = ((night - 0.22) / 0.38).clamp(0.0, 1.0);
+        let win = [
+            (0x6a as f32 + (0xff - 0x6a) as f32 * glow) as u8,
+            (0x7e as f32 + (0xd8 - 0x7e) as f32 * glow) as u8,
+            (0x8a as f32 + (0x7a - 0x8a) as f32 * glow) as u8,
+        ];
 
         match b.kind {
             Kind::House => {
@@ -798,14 +920,7 @@ impl Frame {
                     let py = -12.0 - ph * 9.0;
                     let pxx = 6.3 + (ph * 6.0).sin() * 1.6;
                     let w = 1.6 + ph * 1.8;
-                    self.blend_rect(
-                        (sx + (pxx - w * 0.5) * z) as i32,
-                        (sy + py * z) as i32,
-                        (w * z).max(1.0) as i32,
-                        (w * z).max(1.0) as i32,
-                        [0xd8, 0xd8, 0xdc],
-                        (1.0 - ph) * 0.35,
-                    );
+                    ov!(pxx - w * 0.5, py, w, w, [0xd8, 0xd8, 0xdc], (1.0 - ph) * 0.35);
                 }
                 // 门窗
                 r!(-2.0, 3.0, 4.0, 8.0, [0x3a, 0x2c, 0x20]);
@@ -885,14 +1000,7 @@ impl Frame {
                     255,
                 ];
                 r!(-1.6, -18.0, 3.2, 3.2, orb);
-                self.blend_rect(
-                    (sx - 4.0 * z) as i32,
-                    (sy - 19.0 * z) as i32,
-                    (8.0 * z) as i32,
-                    (6.0 * z) as i32,
-                    [0xb0, 0xd8, 0xff],
-                    0.16 * pulse,
-                );
+                ov!(-4.0, -19.0, 8.0, 6.0, [0xb0, 0xd8, 0xff], 0.16 * pulse);
             }
             Kind::Tower => {
                 // 塔身（上窄下宽）
@@ -963,14 +1071,7 @@ impl Frame {
                 r!(-1.4, -24.0, 2.8, 6.4, [0xff, 0xe0, 0x80]);
                 let pulse = 0.5 + 0.5 * (time * 1.1).sin();
                 r!(-1.0, -28.0, 2.0, 2.0, [0xff, 0xf4, 0xc0]);
-                self.blend_rect(
-                    (sx - 10.0 * z) as i32,
-                    (sy - 28.0 * z) as i32,
-                    (20.0 * z) as i32,
-                    (24.0 * z) as i32,
-                    [0xff, 0xe8, 0x9a],
-                    0.10 + 0.10 * pulse,
-                );
+                ov!(-10.0, -28.0, 20.0, 24.0, [0xff, 0xe8, 0x9a], 0.10 + 0.10 * pulse);
             }
         }
 
@@ -985,6 +1086,7 @@ impl Frame {
                 r!(0.0, 6.0, 3.0, 2.0, [0x14, 0x12, 0x10]);
             }
         }
+        flush!();
     }
 
     fn draw_animal(&mut self, a: &Animal, cam: &Cam) {
@@ -1168,7 +1270,7 @@ impl Frame {
                     let d = hash2(i * 3 + 5, 17);
                     let size = if d > 0.78 { 2 } else { 1 };
                     let speed = 24.0 + d * 46.0;
-                    let drift = (t * 0.7 + h * 6.28).sin() * (3.0 + d * 7.0);
+                    let drift = (t * 0.7 + h * std::f32::consts::TAU).sin() * (3.0 + d * 7.0);
                     let x = (h * SW as f32 + drift) as i32;
                     let y = (t * speed + d * 1400.0).rem_euclid(SH as f32) as i32;
                     let c = if d > 0.78 {
@@ -1181,7 +1283,7 @@ impl Frame {
                 // 近景大雪花
                 for i in 0..22 {
                     let h = hash2(i * 19 + 7, 29);
-                    let drift = (t * 1.25 + h * 6.28).sin() * 13.0;
+                    let drift = (t * 1.25 + h * std::f32::consts::TAU).sin() * 13.0;
                     let x = (h * SW as f32 + drift) as i32;
                     let y = (t * 72.0 + h * 900.0).rem_euclid(SH as f32) as i32;
                     self.blend_rect(x, y, 3, 3, [255, 255, 255], 0.5);
@@ -1252,20 +1354,15 @@ impl Frame {
     }
 
     fn vignette(&mut self) {
-        let edge = 26i32;
-        for y in 0..SH {
-            let dy = (y.min(SH - 1 - y)).min(edge) as f32 / edge as f32;
-            for x in 0..SW {
-                let dx = (x.min(SW - 1 - x)).min(edge) as f32 / edge as f32;
-                let k = 1.0 - (dx.min(dy) * 0.45);
-                if k >= 0.999 {
-                    continue;
-                }
-                let o = ((y * SW + x) * 4) as usize;
-                self.buf[o] = (self.buf[o] as f32 * k) as u8;
-                self.buf[o + 1] = (self.buf[o + 1] as f32 * k) as u8;
-                self.buf[o + 2] = (self.buf[o + 2] as f32 * k) as u8;
+        // 形状在 Frame::new 里就量化好了，这里只剩一次整数乘加
+        for (px, &q) in self.buf.chunks_exact_mut(4).zip(self.vig_idx.iter()) {
+            let k = self.vig_k[q as usize];
+            if k >= 256 {
+                continue;
             }
+            px[0] = ((px[0] as u16 * k) >> 8) as u8;
+            px[1] = ((px[1] as u16 * k) >> 8) as u8;
+            px[2] = ((px[2] as u16 * k) >> 8) as u8;
         }
     }
 
