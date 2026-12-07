@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pixel-genesis 优化成果预览</title>
+<style>
+  :root{
+    --bg:#0d0f14; --panel:#14171f; --panel2:#191d27; --edge:#2a3040;
+    --text:#dfe4ee; --dim:#8b93a5; --gold:#e2b866; --good:#6fcf8f; --bad:#e07a7a;
+    --accent:#5b8def;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font:14px/1.65 "Segoe UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif}
+  .wrap{max-width:1180px;margin:0 auto;padding:36px 24px 72px}
+  header{border-bottom:1px solid var(--edge);padding-bottom:20px;margin-bottom:32px}
+  h1{margin:0 0 8px;font-size:26px;letter-spacing:.5px}
+  .sub{color:var(--dim);font-size:13px}
+  .sub code{background:var(--panel2);padding:2px 7px;border-radius:4px;color:var(--gold);font-size:12px}
+  h2{font-size:17px;margin:40px 0 6px;padding-left:11px;border-left:3px solid var(--gold)}
+  .lead{color:var(--dim);margin:0 0 16px;font-size:13px}
+  .grid{display:grid;gap:16px}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  @media(max-width:900px){.g3,.g2{grid-template-columns:1fr}}
+  figure{margin:0;background:var(--panel);border:1px solid var(--edge);border-radius:8px;overflow:hidden}
+  figure img{display:block;width:100%;height:auto;image-rendering:pixelated}
+  figcaption{padding:10px 13px 12px;font-size:12.5px;color:var(--dim);border-top:1px solid var(--edge)}
+  figcaption b{color:var(--text);display:block;margin-bottom:3px;font-size:13px}
+  .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;margin-right:5px;
+    background:rgba(226,184,102,.14);color:var(--gold)}
+  table{width:100%;border-collapse:collapse;background:var(--panel);
+    border:1px solid var(--edge);border-radius:8px;overflow:hidden;font-size:13px}
+  th,td{padding:9px 13px;text-align:left;border-bottom:1px solid var(--edge)}
+  th{background:var(--panel2);color:var(--dim);font-weight:600;font-size:12px}
+  tr:last-child td{border-bottom:none}
+  .ok{color:var(--good);font-weight:600}
+  .warn{color:var(--gold);font-weight:600}
+  .files{display:grid;grid-template-columns:repeat(auto-fill,minmax(270px,1fr));gap:10px}
+  .file{background:var(--panel);border:1px solid var(--edge);border-radius:7px;padding:11px 13px}
+  .file code{color:var(--gold);font-size:12.5px;display:block;margin-bottom:4px}
+  .file span{color:var(--dim);font-size:12px}
+  ul{margin:8px 0 0;padding-left:20px;color:var(--dim);font-size:13px}
+  ul li{margin:4px 0}
+  ul li b{color:var(--text);font-weight:600}
+  footer{margin-top:48px;padding-top:18px;border-top:1px solid var(--edge);color:var(--dim);font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>pixel-genesis 优化成果预览</h1>
+  <div class="sub">
+    提交 <code>89a786b</code> · 7 个文件 · +882 / −205 行 ·
+    全部画面由 <code>--dump</code> 无头模式实机渲染（seed 7，非示意图）
+  </div>
+</header>
+
+<h2>三族首都近景</h2>
+<p class="lead">zoom 2.5，模拟到第 5 年。建筑、树木、单位现在共用同一套深色描边语言。</p>
+<div class="grid g3">
+  <figure>
+    <img src="cap0.png" alt="人类首都近景">
+    <figcaption><b>人类 · 蓝</b>
+      <span class="tag">红瓦房</span><span class="tag">石砌神龛</span><span class="tag">箭塔</span>
+      道路网络把房屋连成街区，农田呈条纹状，沙滩与浅水过渡自然。</figcaption>
+  </figure>
+  <figure>
+    <img src="cap1.png" alt="兽人首都近景">
+    <figcaption><b>兽人 · 红</b>
+      <span class="tag">兽皮帐</span><span class="tag">木栅</span>
+      建筑更粗犷，屋顶配色与人类明显区分，森林带深色轮廓。</figcaption>
+  </figure>
+  <figure>
+    <img src="cap2.png" alt="精灵首都近景">
+    <figcaption><b>精灵 · 青</b>
+      <span class="tag">林间聚落</span><span class="tag">神龛</span>
+      房屋少而分散，贴近林地边缘，符合种族设定。</figcaption>
+  </figure>
+</div>
+
+<h2>早期 vs 后期</h2>
+<p class="lead">同一视角（人类首都，zoom 2.5）在第 5 年与第 17 年的对比。</p>
+<div class="grid g2">
+  <figure>
+    <img src="cap0.png" alt="第 5 年">
+    <figcaption><b>第 5 年 · 人口 64</b>聚落初具规模，街道已经成形。</figcaption>
+  </figure>
+  <figure>
+    <img src="late.png" alt="第 17 年">
+    <figcaption><b>第 17 年 · 人口 95</b>建成区明显扩张，出现市场、城墙与更多箭塔；人口密度上升后单位开始挤在中心街区。</figcaption>
+  </figure>
+</div>
+
+<h2>全图远景</h2>
+<p class="lead">默认远景 zoom 0.4，触发建筑 LOD。三族聚落与农田分布在不同大陆。</p>
+<div class="grid g2">
+  <figure>
+    <img src="world.png" alt="第 5 年全图">
+    <figcaption><b>第 5 年</b>山脉、河流、海湾层次分明，农田已开垦。</figcaption>
+  </figure>
+  <figure>
+    <img src="late_w2.png" alt="第 17 年全图（修复后）">
+    <figcaption><b>第 17 年 · 修复后</b>道路网络现在清晰可辨——每栋建筑到聚落中心的土路连成路网；农田条纹也照旧。</figcaption>
+  </figure>
+</div>
+
+<h2>本轮修掉的两处问题</h2>
+<p class="lead">上一版截图暴露的问题，这一轮已修，下面是前后对比。</p>
+<div class="grid g2">
+  <figure>
+    <img src="late.png" alt="修复前">
+    <figcaption><b>修复前 · 第 17 年人类首都</b>中心街区单位叠成一片，看不清谁是谁。</figcaption>
+  </figure>
+  <figure>
+    <img src="late2.png" alt="修复后">
+    <figcaption><b>修复后 · 同一时刻同一视角</b>单位沿道路和建筑分散开，偶有擦肩而过，不再糊成一团。</figcaption>
+  </figure>
+</div>
+<ul>
+  <li><b>人口拥挤</b>：根因不是分离力太弱，而是"没事干的人每 6–12 秒无条件换巡逻点，走到一半就换、永远到不了"，
+    八成人口一直在路上互相穿插。现在巡逻点必须可达（落在水里/岩石上的重挑）、每人固定责任扇区、到位后原地停留 3.5–10 秒。</li>
+  <li><b>远景道路</b>：远景下道路只剩贴图里两三个像素，且 <code>draw_land</code> 在 <code>tz &lt; 3.0</code> 时直接返回。
+    现在按缩放给路块叠一层提亮，拉近后淡出交给贴图细节。</li>
+</ul>
+
+<h2>验证结果</h2>
+<p class="lead">以下数字来自实机无头运行，不是估算。</p>
+<table>
+  <tr><th>检查项</th><th>优化前</th><th>优化后</th></tr>
+  <tr><td>单元测试</td><td>25 passed</td><td class="ok">28 passed / 0 failed（新增 3 项存档回归）</td></tr>
+  <tr><td>clippy</td><td>2 处 deny 级 error</td><td class="ok">0 error</td></tr>
+  <tr><td>建筑建在岩石/水里</td><td class="warn">seed 2 有 1 栋</td><td class="ok">8 个种子全部 0</td></tr>
+  <tr><td>单位卡死 / 冻结</td><td>—</td><td class="ok">stuck = 0，frozen ≤ 1</td></tr>
+  <tr><td>泡水 / 越界单位</td><td>—</td><td class="ok">wet_units = 0，out_units = 0</td></tr>
+  <tr><td>1500 秒模拟耗时</td><td>7.1–7.4 s</td><td class="ok">7.0–7.2 s</td></tr>
+  <tr><td>读档后道路 / 同盟</td><td class="warn">道路变焦土、同盟消失</td><td class="ok">完整保留（含 CRC32 校验）</td></tr>
+  <tr><td>单位严重重叠率</td><td class="warn">6.20%（走路占比 82.3%）</td><td class="ok">5.12%（走路占比 68.1%）</td></tr>
+  <tr><td>远景道路可辨</td><td class="warn">几乎看不见</td><td class="ok">路网清晰</td></tr>
+</table>
+<p class="lead" style="margin-top:10px">重叠率按 18 组（6 种子 × 3 时刻）汇总；单次波动较大（6–28 人），改动前后差异约 1 个百分点，属于方向性改善而非精确结论。</p>
+
+<h2>改动文件</h2>
+<div class="files">
+  <div class="file"><code>src/sim/save.rs</code><span>存档边界校验、CRC32、原子写、补齐同盟/战报字段</span></div>
+  <div class="file"><code>src/sim/mod.rs</code><span>寻路加密采样、绕障逃跑、避火方向、数值平衡</span></div>
+  <div class="file"><code>src/sim/war.rs</code><span>宣战门槛、流场缓冲区复用</span></div>
+  <div class="file"><code>src/sim/gen.rs</code><span>初始建筑放置前检查地形</span></div>
+  <div class="file"><code>src/render.rs</code><span>描边统一、步态相位、翻面滞回、暗角/混合优化</span></div>
+  <div class="file"><code>src/main.rs</code><span>UI 反馈、事件队列、折行缓存、读档状态同步</span></div>
+  <div class="file"><code>README.md</code><span>更新存档格式、测试数量与无头参数说明</span></div>
+</div>
+
+<h2>试过但放弃的方案</h2>
+<ul>
+  <li><b>椭圆分离力</b>：按精灵占位（1 格宽 × 2.3 格高）把排斥改成椭圆并累加所有邻居。
+    严重重叠只从 7.6% 降到 6.7%，却让"想走却走不动"的单位从 3 个涨到 14 个——分离力和寻路互相打架。</li>
+  <li><b>工作点按 id 分散</b>：让农夫/矿工/伐木工各挑相邻的不同地块。18 组样本下重叠率 5.06% / 5.97% / 5.67%
+    三种配置互有高低、都在噪声范围内，却要多付约 15% 模拟耗时，因此回退。</li>
+</ul>
+
+<footer>
+  画面生成命令：<code>./target/release/pixel-genesis.exe --dump &lt;秒数&gt; --seed 7 --zoom 2.5 --focus &lt;0|1|2&gt;</code><br>
+  仓库：https://github.com/Brot588/pixel-genesis · 分支 master · 提交 89a786b
+</footer>
+
+</div>
+</body>
+</html>
