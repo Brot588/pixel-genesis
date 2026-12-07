@@ -1318,9 +1318,12 @@ impl Frame {
     /// 土路与势力范围：只画视野内的地块
     fn draw_land(&mut self, w: &World, cam: &Cam) {
         let tz = TILE as f32 * cam.z;
-        if tz < 3.0 {
+        if tz < 2.0 {
             return;
         }
+        // 远景下道路只剩贴图里的两三个像素，路网基本读不出来（只有农田条纹还看得清）。
+        // 按缩放给路块叠一层提亮：拉得越远越明显，镜头拉近后淡出，交给贴图里的车辙细节。
+        let road_a = ((6.0 - tz) / 3.0).clamp(0.0, 1.0) * 0.55;
         let tx0 = (cam.x / TILE as f32).floor().max(0.0) as i32;
         let ty0 = (cam.y / TILE as f32).floor().max(0.0) as i32;
         let tx1 = (((cam.x + SW as f32 / cam.z) / TILE as f32).ceil() as i32).min(crate::sim::W as i32);
@@ -1334,7 +1337,11 @@ impl Frame {
                 if sx < -tz || sy < -tz || sx > SW as f32 || sy > SH as f32 {
                     continue;
                 }
-                if w.road[i] == 0 && w.owner[i] != 255 {
+                if w.road[i] != 0 {
+                    if road_a > 0.01 {
+                        self.blend_rect(sx as i32, sy as i32, s, s, [0xea, 0xd4, 0xa6], road_a);
+                    }
+                } else if w.owner[i] != 255 {
                     let c = crate::sim::FACTION_BODY[w.owner[i] as usize];
                     self.blend_rect(sx as i32, sy as i32, s, s, c, 0.09);
                 }

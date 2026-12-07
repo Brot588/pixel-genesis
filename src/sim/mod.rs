@@ -1590,7 +1590,10 @@ impl World {
     /* ---------------- 单位行为 ---------------- */
 
     fn push_apart(&self, u: &mut Unit, i: usize) {
-        // 只跟"最近的一个"同族邻居较劲：人多的时候合力会互相抵消，推不开
+        // 只跟"最近的一个"同族邻居较劲：人多的时候合力会互相抵消，推不开。
+        // 试过换成贴合精灵占位的椭圆（1.05×2.0 格）并累加所有邻居：严重重叠只从 7.6% 降到 6.7%，
+        // 却让"想走却走不动"的单位从 3 个涨到 14 个——分离力和寻路互相打架，得不偿失。
+        // 真正该治的是"所有人永远在走路"，见 decide() 末尾的巡逻逻辑。
         let gx = ((u.x / CELL) as usize).min(GC - 1);
         let gy = ((u.y / CELL) as usize).min(GR - 1);
         let mut best = 2.6f32;
@@ -1884,7 +1887,8 @@ impl World {
         out
     }
 
-    fn find_rock(&self, x: f32, y: f32, radius: i32) -> Option<(f32, f32)> {        let cx = x as i32;
+    fn find_rock(&self, x: f32, y: f32, radius: i32) -> Option<(f32, f32)> {
+        let cx = x as i32;
         let cy = y as i32;
         let mut r = 2;
         while r <= radius {
@@ -2795,14 +2799,38 @@ impl World {
             self.move_to(u, home_x, home_y, dt, 1.2);
             return;
         }
-        // 没事干的村民去聚落外圈巡逻/采集，不要几百人堆在广场上
+        // 没事干的人去聚落外圈转悠，不要几百人堆在广场上。
+        // 旧版每 6–12 秒无条件换一个随机点：走到一半就换目标，永远到不了，
+        // 于是八成人口一直在路上互相穿插，首都中心糊成一片。
+        // 现在：dir_t 是"走不到就放弃"的时限；到位后改成停留时长，原地歇一会儿再走。
         if u.dir_t <= 0.0 {
-            u.dir_t = self.rng.range(6.0, 12.0);
+            // 每人一个固定的责任扇区，只在扇区里小幅摆动——大家各走各的，不用抢同一条路。
+            // 点必须真的走得到：旧版随机点有一多半落在水里/岩石上，
+            // 单位会在岸边反复试探永远到不了，于是八成人口一直在路上互相穿插。
+            let base = hash2(u.id as i32 * 7 + 3, u.id as i32 * 13 + 5) * std::f32::consts::TAU;
+            let mut picked = false;
+            for _ in 0..6 {
+                let a = base + self.rng.range(-0.7, 0.7);
+                let r = self.rng.range(7.0, 30.0);
+                let (px, py) = (home_x + a.cos() * r, home_y + a.sin() * r);
+                if !self.pass_at(px, py) {
+                    continue;
+                }
+                let dd = ((px - u.x).powi(2) + (py - u.y).powi(2)).sqrt();
+                if dd > 0.5 && !self.clear_path(u.x, u.y, (py - u.y).atan2(px - u.x), dd.min(4.0)) {
+                    continue;
+                }
+                u.scout_tx = px;
+                u.scout_ty = py;
+                picked = true;
+                break;
+            }
+            if !picked {
+                u.scout_tx = home_x;
+                u.scout_ty = home_y;
+            }
             u.spd = self.rng.range(0.9, 1.5);
-            let a = self.rng.range(0.0, std::f32::consts::TAU);
-            let r = self.rng.range(8.0, 28.0);
-            u.scout_tx = home_x + a.cos() * r;
-            u.scout_ty = home_y + a.sin() * r;
+            u.dir_t = self.rng.range(14.0, 26.0);
             u.idle = false;
         }
         let d = ((u.x - u.scout_tx).powi(2) + (u.y - u.scout_ty).powi(2)).sqrt();
@@ -2817,6 +2845,11 @@ impl World {
             u.act = Act::Idle;
             u.stuck_t = 0.0;
             u.dir += self.rng.range(-0.8, 0.8) * dt;
+            if !u.idle {
+                // 刚到位：把"赶路时限"换成"停留时长"
+                u.idle = true;
+                u.dir_t = self.rng.range(3.5, 10.0);
+            }
         }
     }
 

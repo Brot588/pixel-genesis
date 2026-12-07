@@ -392,6 +392,105 @@ fn dump(args: &[String]) {
         if best < f32::MAX { nn_sum += best; nn_n += 1; }
     }
     if nn_n > 0 { println!("nn_dist={:.2}", nn_sum / nn_n as f32); }
+    // 拥挤度：身边 1.5 格内同族邻居 ≥3 个就算"扎堆"，另外统计几乎完全重叠的对数
+    {
+        let live: Vec<&sim::Unit> = world.units.iter().filter(|u| !u.dead).collect();
+        let mut dense = 0usize;
+        let mut overlap = 0usize;
+        let mut worst = 0usize;
+        // 扎堆单位按「职业+行为」分类，用来判断是哪一类人在挤
+        let mut by_job = [0usize; 5];
+        let mut by_act = [0usize; 6];
+        let mut dsum = 0.0f32;
+        for a in &live {
+            let mut n = 0usize;
+            for b in &live {
+                if a.f != b.f || std::ptr::eq(*a, *b) { continue; }
+                let d = (a.x - b.x).hypot(a.y - b.y);
+                if d < 1.5 { n += 1; }
+                if d < 0.6 { overlap += 1; }
+            }
+            worst = worst.max(n);
+            if n >= 3 {
+                dense += 1;
+                by_job[match a.job {
+                    sim::Job::Villager => 0, sim::Job::Warrior => 1, sim::Job::Builder => 2,
+                    sim::Job::Scout => 3, _ => 4 }] += 1;
+                by_act[match a.act {
+                    sim::Act::Idle => 0, sim::Act::Walk => 1, sim::Act::Fight => 2,
+                    sim::Act::Flee => 3, sim::Act::Rest => 4, _ => 5 }] += 1;
+                let f = a.f as usize;
+                dsum += (a.x - world.factions[f].cx).hypot(a.y - world.factions[f].cy);
+            }
+        }
+        println!(
+            "crowd dense={} overlap_pairs={} worst_neighbors={} of {}  by_job(农战工斥首)={:?} by_act(闲走战逃休*)={:?} avg_dist_to_capital={:.1}",
+            dense, overlap / 2, worst, live.len(), by_job, by_act,
+            if dense > 0 { dsum / dense as f32 } else { 0.0 }
+        );
+        // 画面重叠：人物精灵约 7×16 像素、格子 7 像素，也就是一个人占 1 格宽、2.3 格高。
+        // 逻辑上"没撞"的两个人，精灵可能已经叠在一起——这才是截图里糊成一片的原因。
+        let mut vis = 0usize;
+        let mut vis_pairs = 0usize;
+        let mut worst_vis = 0usize;
+        let mut vjob = [0usize; 5];
+        let mut vact = [0usize; 6];
+        // 严重重叠：精灵大面积叠在一起（糊成一片的那种）
+        let mut bad = 0usize;
+        let mut bad_pairs = 0usize;
+        let mut bjob = [0usize; 5];
+        let mut bact = [0usize; 6];
+        for a in &live {
+            let mut n = 0usize;
+            for b in &live {
+                if a.f != b.f || std::ptr::eq(*a, *b) { continue; }
+                let (dx, dy) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+                if dx < 1.0 && dy < 2.2 {
+                    n += 1;
+                    vis_pairs += 1;
+                    if dx < 0.7 && dy < 1.6 {
+                        bad_pairs += 1;
+                    }
+                }
+            }
+            worst_vis = worst_vis.max(n);
+            if n >= 2 {
+                vis += 1;
+                vjob[match a.job {
+                    sim::Job::Villager => 0, sim::Job::Warrior => 1, sim::Job::Builder => 2,
+                    sim::Job::Scout => 3, _ => 4 }] += 1;
+                vact[match a.act {
+                    sim::Act::Idle => 0, sim::Act::Walk => 1, sim::Act::Fight => 2,
+                    sim::Act::Flee => 3, sim::Act::Rest => 4, _ => 5 }] += 1;
+            }
+            let mut nb = 0usize;
+            for b in &live {
+                if a.f != b.f || std::ptr::eq(*a, *b) { continue; }
+                if (a.x - b.x).abs() < 0.7 && (a.y - b.y).abs() < 1.6 {
+                    nb += 1;
+                }
+            }
+            if nb >= 1 {
+                bad += 1;
+                bjob[match a.job {
+                    sim::Job::Villager => 0, sim::Job::Warrior => 1, sim::Job::Builder => 2,
+                    sim::Job::Scout => 3, _ => 4 }] += 1;
+                bact[match a.act {
+                    sim::Act::Idle => 0, sim::Act::Walk => 1, sim::Act::Fight => 2,
+                    sim::Act::Flee => 3, sim::Act::Rest => 4, _ => 5 }] += 1;
+            }
+        }
+        println!(
+            "visual touched_units={} touched_pairs={} worst_stack={}  by_job(农战工斥首)={:?} by_act(闲走战逃休*)={:?}",
+            vis, vis_pairs / 2, worst_vis, vjob, vact
+        );
+        println!(
+            "overlap bad_units={} bad_pairs={} of {} ({:.1}%)  by_job(农战工斥首)={:?} by_act(闲走战逃休*)={:?}",
+            bad, bad_pairs / 2, live.len(),
+            if live.is_empty() { 0.0 } else { bad as f32 * 100.0 / live.len() as f32 },
+            bjob, bact
+        );
+    }
     println!("warriors={:?} farms={:?}", army, farms);
     // 建筑构成：按族统计六类建筑（含在建），并标出奇观开工/进度
     {
@@ -539,6 +638,16 @@ fn dump(args: &[String]) {
     let walking = world.units.iter().filter(|u| u.act == sim::Act::Walk).count();
     let frozen = world.units.iter().filter(|u| u.still_t > 1.2).count();
     println!("stuck={} frozen={} walking={}", stuck, frozen, walking);
+    {
+        // 全员行为分布：用来确认"大部分人在干什么"
+        let mut acts = [0usize; 6];
+        for u in world.units.iter().filter(|u| !u.dead) {
+            acts[match u.act {
+                sim::Act::Idle => 0, sim::Act::Walk => 1, sim::Act::Fight => 2,
+                sim::Act::Flee => 3, sim::Act::Rest => 4, _ => 5 }] += 1;
+        }
+        println!("acts(闲走战逃休*)={:?}", acts);
+    }
     match frame.write_ppm(&out) {
         Ok(()) => println!("wrote {out}"),
         Err(e) => eprintln!("write failed: {e}"),
